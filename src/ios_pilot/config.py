@@ -52,6 +52,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "mjpeg_port": 9100,
     "mjpeg_idle_disconnect_sec": 3.0,
     "model_idle_unload_sec": 600.0,
+    "daemon_idle_exit_sec": 1800.0,  # Auto-stop WDA & exit daemon cleanly after 30 min idle (0 to disable)
     "session_refresh_actions": 200,
     "session_refresh_sec": 7200.0,
     "health_interval_idle_sec": 30.0,

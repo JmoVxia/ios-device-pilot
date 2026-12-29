@@ -21,4 +21,4 @@ description: Control real physical iOS devices and transfer sandbox data/logs vi
 ## 3. Safety Guardrails & Cooling
 - Keep `guard=true` (default) on autonomous batches/macros. On `paused_by_guard`, inspect returned OCR before acting.
 - On `needs_host_vision`, use the attached compressed image to pick exact coordinates (L3 escalation).
-- Let the 3-second auto-cooldown drop MJPEG or call `power_sleep()` explicitly after long sessions.
+- Let the 3-second auto-cooldown drop MJPEG during short pauses; when the user's testing session is completely finished, call `power_sleep(shutdown=true)` to cleanly stop WDA and exit the daemon (otherwise it auto-exits after 30 min idle).

@@ -553,16 +553,25 @@ class DeviceDaemon:
 
     async def _op_power_sleep(self, req: dict[str, Any]) -> dict[str, Any]:
         deep = bool(req.get("deep", False))
+        shutdown = bool(req.get("shutdown", False))
         disconnected = False
         unloaded = False
         if self.screen is not None:
             disconnected = self.screen.disconnect()
             if disconnected:
                 self.mjpeg_disconnects += 1
-        if deep:
+        if deep or shutdown:
             unloaded = self.models.close()
             if unloaded:
                 self.model_unloads += 1
+        if shutdown:
+            self.stop_event.set()
+            return {
+                "mjpeg_disconnected": disconnected,
+                "model_unloaded": unloaded,
+                "shutting_down": True,
+                "power_state": "STOPPING",
+            }
         self.power_state = self._compute_power_state()
         return {
             "mjpeg_disconnected": disconnected,
@@ -598,6 +607,13 @@ class DeviceDaemon:
             if self.models.unload_if_idle(model_idle):
                 self.model_unloads += 1
                 self.power_state = "DEEP_IDLE"
+
+            # Tier 4: AUTO_EXIT — cleanly close WDA, release port leases, and exit daemon after long idle.
+            exit_idle = float(self.cfg.get("daemon_idle_exit_sec", 1800.0))
+            if exit_idle > 0 and (now - self.last_activity) >= exit_idle:
+                print(f"Auto-exiting idle daemon after {int(now - self.last_activity)}s of inactivity.", flush=True)
+                self.stop_event.set()
+                return
 
             # Idle-boundary WDA session refresh (clears iOS memory fragmentation without interrupting work).
             if self.runner is not None and (

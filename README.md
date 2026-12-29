@@ -16,6 +16,7 @@
   - **`ACTIVE`**: Single 12 FPS MJPEG stream active only while frames are being requested.
   - **`COOLDOWN`** *(auto-triggered after 3 s idle)*: Immediately drops the MJPEG TCP socket so WDA stops GPU video encoding instantly — **zero HTTP settings writes**.
   - **`DEEP_IDLE`** *(auto-triggered after 10 min idle)*: Automatically unloads the local VLM (`llama-server`) to reclaim host RAM/GPU; WDA liveness probes stay minimal (`GET /status` every 30 s).
+  - **`AUTO_EXIT`** *(auto-triggered after 30 min idle, configurable via `daemon_idle_exit_sec`)*: Cleanly stops WDA, releases port leases and USB tunnels, and exits the daemon automatically (or trigger immediately via `power_sleep(shutdown=true)` / `ios-pilot stop`).
 - **Self-Healing Compiled Macros (Tier 1 — 0-Token Native Replay)**: Pass `save_macro="<name>"` once an AI-explored flow succeeds. Future runs execute locally via `macro_pilot(action="run")` with merged W3C pointer chains and `< 2 ms` patch verification (**0 cloud tokens**). If UI drifts, execution halts at that exact step, self-heals locally (L1/L2) and updates the macro in place — or escalates to L3 host vision.
 - **Microsecond Local Optimizations (Tier 2)**:
   - **Single-HTTP W3C `/actions` multi-swipe & tap merging**: Contiguous taps, swipes, and pauses compile into one W3C pointer trajectory (`w3c_actions_chain`), eliminating inter-gesture HTTP gaps.

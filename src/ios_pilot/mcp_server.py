@@ -178,12 +178,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "power_sleep",
-        "description": "Immediately drop the MJPEG video stream to cool down the device (deep=true also unloads local VLM).",
+        "description": (
+            "Immediately drop the MJPEG video stream to cool down the device. "
+            "Set deep=true to also unload local VLM; set shutdown=true to cleanly stop WDA and exit the daemon when finished."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "udid": {"type": "string"},
                 "deep": {"type": "boolean", "default": False},
+                "shutdown": {"type": "boolean", "default": False, "description": "Fully stop WDA session and exit daemon cleanly."},
             },
         },
     },
@@ -348,7 +352,13 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
     udid = _resolve_udid(args)
 
     if name == "power_sleep":
-        res = rpc(udid, "power_sleep", timeout=5.0, deep=bool(args.get("deep", False)))
+        res = rpc(
+            udid,
+            "power_sleep",
+            timeout=5.0,
+            deep=bool(args.get("deep", False)),
+            shutdown=bool(args.get("shutdown", False)),
+        )
         return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
 
     if name == "transfer_data":
