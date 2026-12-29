@@ -23,7 +23,7 @@ from ios_pilot.config import (
     save_config,
     validate_udid,
 )
-from ios_pilot.transfer import discover_wda_runners, list_usb_devices, unique_udids
+from ios_pilot.transfer import discover_wda_runners, list_usb_devices, resolve_default_udid, unique_udids
 
 
 def _emit(data: Any) -> None:
@@ -174,15 +174,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
 
 def _pick_udid(udid_arg: str | None) -> str:
-    if udid_arg:
-        return validate_udid(udid_arg)
-    cfg_udid = load_config().get("default_udid")
-    if cfg_udid:
-        return validate_udid(cfg_udid)
-    udids = unique_udids(asyncio.run(list_usb_devices()))
-    if len(udids) == 1:
-        return validate_udid(udids[0])
-    raise ValueError("Pass --udid or run `ios-pilot init` to configure default_udid.")
+    return resolve_default_udid(udid_arg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -494,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "observe":
         roi_val = json.loads(args.roi) if args.roi and args.roi.lstrip().startswith("[") else args.roi
-        res = rpc(udid, "observe", timeout=15.0, mode=args.mode, roi=roi_val, accurate=args.accurate, save_path=args.save_path)
+        res = rpc(udid, "observe", timeout=25.0, mode=args.mode, roi=roi_val, accurate=args.accurate, save_path=args.save_path)
         if "image_jpeg_b64" in res:
             res["image_jpeg_b64"] = f"<base64:{len(res['image_jpeg_b64'])} chars>"
         _emit(res)

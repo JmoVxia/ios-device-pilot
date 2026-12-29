@@ -156,7 +156,7 @@ public final class IOSPilotDebugBridge {
         do {
             switch (method, path) {
             case ("GET", "/__qa/health"):
-                return (200, ["ok": true, "bridge": "ios-device-pilot", "version": "1.0.2"])
+                return (200, ["ok": true, "bridge": "ios-device-pilot", "version": "1.0.3"])
             case ("GET", "/__qa/state"):
                 let state = await onState?() ?? [:]
                 return (200, ["ok": true, "state": state])

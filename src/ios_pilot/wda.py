@@ -25,6 +25,24 @@ class WDAError(RuntimeError):
         self.wda_error = wda_error
 
 
+def _probe_wda_ready(port: int, timeout: float = 1.0) -> bool:
+    """Isolated short probe used while waiting for WDA boot (avoids polluting main client reconnect counters)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", "/status", headers={"Connection": "close"})
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            return False
+        data = json.loads(raw) if raw else {}
+        val = data.get("value")
+        return isinstance(val, dict) and bool(val.get("ready"))
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        conn.close()
+
+
 class Client:
     """Thread-safe HTTP Keep-Alive client for WebDriverAgent."""
 
@@ -34,6 +52,7 @@ class Client:
         self.default_settings = dict(settings or {})
         self._lock = threading.RLock()
         self._conn: http.client.HTTPConnection | None = None
+        self._active_bundle_cache: tuple[float, str] | None = None
         self.settings_writes = 0
         self.requests_count = 0
         self.reconnects = 0
@@ -135,7 +154,23 @@ class Client:
         return self.request("GET", path, **kw).get("value")
 
     def post(self, path: str, data: Any = None, **kw: Any) -> Any:
+        if path != "/appium/settings":
+            self._active_bundle_cache = None
         return self.request("POST", path, data if data is not None else {}, **kw).get("value")
+
+    def invalidate_active_bundle(self) -> None:
+        self._active_bundle_cache = None
+
+    def active_bundle(self, *, ttl_sec: float = 0.5) -> str:
+        """Return foreground bundleId with a short TTL cache (auto-invalidated on every mutating POST)."""
+        now = time.monotonic()
+        cached = self._active_bundle_cache
+        if ttl_sec > 0 and cached is not None and (now - cached[0]) <= ttl_sec:
+            return cached[1]
+        info = self.get("/wda/activeAppInfo")
+        bundle = str((info or {}).get("bundleId") or "")
+        self._active_bundle_cache = (time.monotonic(), bundle)
+        return bundle
 
     def apply_settings(self, changes: dict[str, Any], *, verify: bool = False) -> None:
         if not changes:
@@ -283,6 +318,55 @@ class Client:
     def long_press_xy(self, x: int, y: int, duration: float = 0.8, timeout: float = 10.0) -> Any:
         return self.post("/wda/touchAndHold", {"x": x, "y": y, "duration": duration}, timeout=max(timeout, duration + 4))
 
+    def swipe_xy(
+        self,
+        from_x: int,
+        from_y: int,
+        to_x: int,
+        to_y: int,
+        *,
+        duration: float = 0.4,
+        press_duration: float = 0.03,
+        hold_duration: float = 0.04,
+        timeout: float = 12.0,
+    ) -> Any:
+        """Fast single swipe via W3C /actions (~2x faster than legacy /wda/pressAndDragWithVelocity).
+
+        Only falls back to legacy drag_xy on deterministic unsupported-endpoint responses (404/405).
+        """
+        move_ms = max(40, round(duration * 1000))
+        press_ms = max(10, round(press_duration * 1000))
+        hold_ms = max(0, round(hold_duration * 1000))
+        try:
+            return self.actions(
+                [
+                    {"type": "pointerMove", "duration": 0, "x": from_x, "y": from_y},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pause", "duration": press_ms},
+                    {"type": "pointerMove", "duration": move_ms, "x": to_x, "y": to_y},
+                    {"type": "pause", "duration": hold_ms},
+                    {"type": "pointerUp", "button": 0},
+                ],
+                timeout=max(timeout, duration + hold_duration + 6.0),
+            )
+        except WDAError as exc:
+            err_kind = (exc.wda_error or "").lower()
+            err_text = str(exc).lower()
+            if exc.status in (404, 405) or err_kind in ("unknown command", "unsupported operation") or "unknown command" in err_text:
+                import math
+                dist = max(1.0, math.hypot(to_x - from_x, to_y - from_y))
+                return self.drag_xy(
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    velocity=dist / max(0.05, duration),
+                    press_duration=press_duration,
+                    hold_duration=hold_duration,
+                    timeout=timeout,
+                )
+            raise
+
     def drag_xy(
         self,
         from_x: int,
@@ -394,14 +478,11 @@ class Runner:
                 self._test_task.result()
                 raise WDAError("WDA runner exited immediately after launch")
             await asyncio.sleep(0.15)
-            try:
-                status = await asyncio.to_thread(self.client.get, "/status", scoped=False, timeout=1.2)
-                if isinstance(status, dict) and status.get("ready") and not self._test_task.done():
-                    await asyncio.to_thread(self.client.connect, self.settings)
-                    self.session_created_at = time.monotonic()
-                    return
-            except (OSError, http.client.HTTPException, WDAError):
-                continue
+            ready = await asyncio.to_thread(_probe_wda_ready, self.port, 1.0)
+            if ready and not self._test_task.done():
+                await asyncio.to_thread(self.client.connect, self.settings)
+                self.session_created_at = time.monotonic()
+                return
         raise WDAError("Timed out waiting for WDA readiness. Check unlock state, Developer Mode, and signing.")
 
     def is_alive(self) -> bool:

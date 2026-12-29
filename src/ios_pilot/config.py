@@ -14,6 +14,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -108,6 +109,49 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
+def atomic_write_json(
+    path: Path,
+    payload: Any,
+    *,
+    indent: int | None = 2,
+    mode: int | None = None,
+    trailing_newline: bool = False,
+) -> Path:
+    """Crash-safe, race-free atomic JSON write via same-directory NamedTemporaryFile + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=indent) + ("\n" if trailing_newline else "")
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
+            fh.write(text)
+            tmp = Path(fh.name)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        tmp.replace(path)
+        return path
+    except BaseException:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        raise
+
+
+@contextlib.contextmanager
+def file_lock(path: Path, *, blocking: bool = True, busy_msg: str | None = None):
+    """Advisory cross-process flock guard with explicit blocking vs non-blocking semantics."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as fh:
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fh.fileno(), flags)
+        except BlockingIOError:
+            raise RuntimeError(busy_msg or f"Lock held: {path}") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def save_config(updates: dict[str, Any]) -> Path:
     CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     current = {}
@@ -117,11 +161,7 @@ def save_config(updates: dict[str, Any]) -> Path:
         except (OSError, ValueError):
             current = {}
     current.update(updates)
-    tmp = CONFIG_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(CONFIG_FILE)
-    return CONFIG_FILE
+    return atomic_write_json(CONFIG_FILE, current, indent=2, mode=0o600, trailing_newline=True)
 
 
 def validate_udid(udid: str | None) -> str:
@@ -144,14 +184,33 @@ def cache_subdir(name: str) -> Path:
     return folder
 
 
+def asset_dir_candidates(name: str) -> list[Path]:
+    """Return candidate asset directories in priority order (primary first, legacy fallback)."""
+    return [CACHE_DIR / name, LEGACY_CACHE_DIR / name]
+
+
+def _dir_has_real_assets(folder: Path, name: str) -> bool:
+    if not folder.is_dir():
+        return False
+    if name == "model":
+        return any(folder.glob("*.gguf"))
+    for child in folder.iterdir():
+        if child.name.startswith(".") or child.suffix in (".lock", ".log", ".tmp"):
+            continue
+        return True
+    return False
+
+
 def find_asset_dir(name: str) -> Path:
-    """Locate cached runtime assets (e.g. 'model', 'vision'), reusing legacy cache if present."""
-    primary = CACHE_DIR / name
-    if primary.exists():
-        return primary
-    legacy = LEGACY_CACHE_DIR / name
-    if legacy.exists():
-        return legacy
+    """Locate cached runtime assets (e.g. 'model', 'vision'), never letting an empty dir shadow legacy assets."""
+    candidates = asset_dir_candidates(name)
+    for folder in candidates:
+        if _dir_has_real_assets(folder, name):
+            return folder
+    for folder in candidates:
+        if folder.is_dir():
+            return folder
+    primary = candidates[0]
     primary.mkdir(mode=0o700, parents=True, exist_ok=True)
     return primary
 
@@ -173,7 +232,7 @@ def resolve_python_executable() -> str:
     return sys.executable
 
 
-def _pid_alive(pid: int) -> bool:
+def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     try:
@@ -183,6 +242,9 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+_pid_alive = pid_alive
 
 
 def _port_free(port: int) -> bool:
@@ -208,55 +270,49 @@ def allocate_port_pair(
     lock_path = CACHE_DIR / "ports.lock"
     leases_path = CACHE_DIR / "port_leases.json"
 
-    with lock_path.open("a") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            leases: dict[str, dict[str, int]] = {}
-            if leases_path.is_file():
-                try:
-                    raw = json.loads(leases_path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        leases = {
-                            k: v
-                            for k, v in raw.items()
-                            if isinstance(v, dict) and _pid_alive(int(v.get("pid", 0)))
-                        }
-                except (OSError, ValueError):
-                    leases = {}
+    with file_lock(lock_path, blocking=True):
+        leases: dict[str, dict[str, int]] = {}
+        if leases_path.is_file():
+            try:
+                raw = json.loads(leases_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    leases = {
+                        k: v
+                        for k, v in raw.items()
+                        if isinstance(v, dict) and pid_alive(int(v.get("pid", 0)))
+                    }
+            except (OSError, ValueError):
+                leases = {}
 
-            # Reuse existing lease for this same UDID & PID if already allocated
-            used_ports: set[int] = set()
-            for dev, entry in leases.items():
-                if dev != udid:
-                    used_ports.add(int(entry.get("wda", 0)))
-                    used_ports.add(int(entry.get("mjpeg", 0)))
+        # Reuse existing lease for this same UDID & PID if already allocated
+        used_ports: set[int] = set()
+        for dev, entry in leases.items():
+            if dev != udid:
+                used_ports.add(int(entry.get("wda", 0)))
+                used_ports.add(int(entry.get("mjpeg", 0)))
 
-            if explicit:
-                wda_p, mj_p = int(preferred_wda), int(preferred_mjpeg)
-                if wda_p in used_ports or mj_p in used_ports or not _port_free(wda_p) or not _port_free(mj_p):
-                    raise RuntimeError(
-                        f"Requested ports ({wda_p}, {mj_p}) are already in use; omit --port for automatic collision-free allocation."
-                    )
-            else:
-                wda_p = mj_p = 0
-                for offset in range(64):
-                    cand_w = int(preferred_wda) + offset
-                    cand_m = int(preferred_mjpeg) + offset
-                    if cand_w == cand_m or cand_w in used_ports or cand_m in used_ports:
-                        continue
-                    if _port_free(cand_w) and _port_free(cand_m):
-                        wda_p, mj_p = cand_w, cand_m
-                        break
-                if not wda_p:
-                    raise RuntimeError("Unable to find a free (wda, mjpeg) port pair after 64 offsets")
+        if explicit:
+            wda_p, mj_p = int(preferred_wda), int(preferred_mjpeg)
+            if wda_p in used_ports or mj_p in used_ports or not _port_free(wda_p) or not _port_free(mj_p):
+                raise RuntimeError(
+                    f"Requested ports ({wda_p}, {mj_p}) are already in use; omit --port for automatic collision-free allocation."
+                )
+        else:
+            wda_p = mj_p = 0
+            for offset in range(64):
+                cand_w = int(preferred_wda) + offset
+                cand_m = int(preferred_mjpeg) + offset
+                if cand_w == cand_m or cand_w in used_ports or cand_m in used_ports:
+                    continue
+                if _port_free(cand_w) and _port_free(cand_m):
+                    wda_p, mj_p = cand_w, cand_m
+                    break
+            if not wda_p:
+                raise RuntimeError("Unable to find a free (wda, mjpeg) port pair after 64 offsets")
 
-            leases[udid] = {"wda": wda_p, "mjpeg": mj_p, "pid": os.getpid()}
-            tmp = leases_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(leases, indent=2), encoding="utf-8")
-            tmp.replace(leases_path)
-            return wda_p, mj_p
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        leases[udid] = {"wda": wda_p, "mjpeg": mj_p, "pid": os.getpid()}
+        atomic_write_json(leases_path, leases, indent=2)
+        return wda_p, mj_p
 
 
 def release_port_pair(udid: str, *, force: bool = False) -> None:
@@ -264,37 +320,28 @@ def release_port_pair(udid: str, *, force: bool = False) -> None:
     leases_path = CACHE_DIR / "port_leases.json"
     if not leases_path.is_file():
         return
-    with lock_path.open("a") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    with file_lock(lock_path, blocking=True):
         try:
             leases = json.loads(leases_path.read_text(encoding="utf-8"))
             if isinstance(leases, dict) and udid in leases:
                 entry = leases[udid]
                 owner_pid = int(entry.get("pid", 0)) if isinstance(entry, dict) else 0
-                if force or owner_pid == os.getpid() or not _pid_alive(owner_pid):
+                if force or owner_pid == os.getpid() or not pid_alive(owner_pid):
                     del leases[udid]
-                    tmp = leases_path.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(leases, indent=2), encoding="utf-8")
-                    tmp.replace(leases_path)
+                    atomic_write_json(leases_path, leases, indent=2)
         except (OSError, ValueError):
             pass
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
 def device_lock(udid: str, name: str = "use", *, blocking: bool = False):
     path = device_dir(udid) / f"{name}.lock"
-    with path.open("a") as fh:
-        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            fcntl.flock(fh.fileno(), flags)
-        except BlockingIOError:
-            raise RuntimeError(f"Device {udid} is busy ({name} lock held); refusing concurrent access.") from None
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    with file_lock(
+        path,
+        blocking=blocking,
+        busy_msg=f"Device {udid} is busy ({name} lock held); refusing concurrent access.",
+    ):
+        yield
 
 
 def rpc(udid: str, op: str, timeout: float = 20.0, **fields: Any) -> dict[str, Any]:

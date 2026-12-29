@@ -858,6 +858,105 @@ class CoreTests(unittest.TestCase):
 
         asyncio.run(_check_daemon())
 
+    def test_v103_empty_model_dir_no_shadowing_cjk_ocr_guard_w3c_swipe_and_lockfree_shutdown(self):
+        import asyncio
+        import tempfile
+        from unittest import mock
+        from ios_pilot import config as cfg_mod
+        from ios_pilot.daemon import DeviceDaemon
+        from ios_pilot.frames import needs_accurate_ocr
+        from ios_pilot.vision import _find_local_llama_assets
+
+        # 1) Empty primary CACHE_DIR/model with vlm.lock MUST NOT shadow real weights in LEGACY_CACHE_DIR/model!
+        with tempfile.TemporaryDirectory() as td:
+            primary_root = Path(td) / "ios-pilot"
+            legacy_root = Path(td) / "ios-qa"
+            (primary_root / "model").mkdir(parents=True)
+            (primary_root / "model" / "vlm.lock").write_text("", encoding="utf-8")
+            (legacy_root / "model").mkdir(parents=True)
+            (legacy_root / "model" / "DemoVLM.gguf").write_bytes(b"gguf")
+            (legacy_root / "model" / "mmproj-demo.gguf").write_bytes(b"mmproj")
+            bin_path = legacy_root / "model" / "llama-server"
+            bin_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            bin_path.chmod(0o755)
+
+            with mock.patch.object(cfg_mod, "CACHE_DIR", primary_root), \
+                 mock.patch.object(cfg_mod, "LEGACY_CACHE_DIR", legacy_root):
+                self.assertEqual(cfg_mod.find_asset_dir("model"), legacy_root / "model")
+                assets = _find_local_llama_assets("DemoVLM")
+                self.assertIsNotNone(assets)
+                self.assertEqual(assets[1], legacy_root / "model" / "DemoVLM.gguf")
+
+        # 2) CJK OCR auto-accurate routing: non-ASCII targets -> Accurate; pure ASCII -> Fast; full-screen CJK -> Accurate.
+        self.assertTrue(needs_accurate_ocr(["zh-Hans", "en-US"], ["通用"]))
+        self.assertFalse(needs_accurate_ocr(["zh-Hans", "en-US"], ["Settings"]))
+        self.assertTrue(needs_accurate_ocr(["zh-Hans", "en-US"], None))
+        self.assertFalse(needs_accurate_ocr(["en-US"], None))
+
+        # 3) WDA Client.swipe_xy uses W3C /actions, and active_bundle TTL caches & invalidates on POST.
+        srv = FakeWDAServer()
+        mjpeg = FakeMJPEGServer()
+        client = Client(srv.port, settings=DEFAULT_WDA_SETTINGS)
+        stream = ScreenStream(mjpeg.port)
+        try:
+            client.connect()
+            before_app_reqs = len([1 for m, p in srv.requests if p.endswith("/activeAppInfo")])
+            self.assertEqual(client.active_bundle(ttl_sec=1.0), "com.apple.Preferences")
+            self.assertEqual(client.active_bundle(ttl_sec=1.0), "com.apple.Preferences")
+            after_cached = len([1 for m, p in srv.requests if p.endswith("/activeAppInfo")])
+            self.assertEqual(after_cached - before_app_reqs, 1)  # Second call hit TTL cache!
+
+            # Swipe via W3C /actions must invalidate active_bundle cache
+            before_actions = len([1 for m, p in srv.requests if p.endswith("/actions")])
+            client.swipe_xy(100, 600, 100, 200, duration=0.25)
+            after_actions = len([1 for m, p in srv.requests if p.endswith("/actions")])
+            self.assertEqual(after_actions - before_actions, 1)
+            self.assertEqual(client.active_bundle(ttl_sec=1.0), "com.apple.Preferences")
+            after_invalidated = len([1 for m, p in srv.requests if p.endswith("/activeAppInfo")])
+            self.assertEqual(after_invalidated - after_cached, 1)
+
+            # 4) Pure text assert_text miss must NOT invoke local VLM even when l2_ready=True!
+            models = ModelManager({"fast_vision_model": "apple-vision", "strong_vision_model": "TestVLM"})
+            loc = Locator("v103-ut", ["zh-Hans", "en-US"], models, cold=True)
+            engine = FlowEngine(
+                udid="TEST-UDID-V103",
+                client=client,
+                screen=stream,
+                locator=loc,
+                window_size={"width": 393, "height": 852},
+                guard_enabled=True,
+            )
+            with mock.patch.object(models, "is_available", return_value=True), \
+                 mock.patch.object(loc, "ocr_lines", return_value=[("设置", 0.5, 0.1, 0.2, 0.05)]), \
+                 mock.patch.object(loc, "ask_vlm") as mock_vlm:
+                with self.assertRaises(TimeoutError):
+                    engine.locate(0, "assert_text", "不存在的文字", {}, timeout=0.05)
+                self.assertEqual(mock_vlm.call_count, 0)
+
+            # 5) locate() with expected_app must fetch active_bundle and trigger foreground_mismatch guard!
+            with mock.patch.object(loc, "ocr_lines", return_value=[("设置", 0.5, 0.1, 0.2, 0.05)]):
+                with self.assertRaises(GuardPausedError) as ctx:
+                    engine.locate(0, "tap", "设置", {"expected_app": "com.example.other"}, timeout=0.2)
+                self.assertEqual(ctx.exception.hit.category, "foreground_mismatch")
+        finally:
+            client.close()
+            stream.disconnect()
+            srv.close()
+            mjpeg.close()
+
+        # 6) power_sleep(shutdown=True) bypasses busy lock immediately (no deadlock/refusal on hung ops).
+        async def _check_lockfree_shutdown():
+            d = DeviceDaemon("TEST-SHUTDOWN-01")
+            await d.busy.acquire()
+            try:
+                res = await d.dispatch({"op": "power_sleep", "deep": False, "shutdown": True})
+                self.assertTrue(res["shutting_down"])
+                self.assertTrue(d.stop_event.is_set())
+            finally:
+                d.busy.release()
+
+        asyncio.run(_check_lockfree_shutdown())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,7 @@ import tempfile
 import time
 from typing import Any
 
-from ios_pilot.config import cache_subdir
+from ios_pilot.config import atomic_write_json, cache_subdir, load_config, validate_udid
 
 NOISY_SYSLOG_TOKENS: tuple[str, ...] = (
     "[CLGyro]",
@@ -83,14 +83,10 @@ class SyncIndex:
     def save(self) -> None:
         if not self._dirty:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         if len(self.entries) > 2000:
             keys = list(self.entries.keys())[-2000:]
             self.entries = {k: self.entries[k] for k in keys}
-        with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False, encoding="utf-8") as fh:
-            json.dump(self.entries, fh, ensure_ascii=False)
-            tmp = Path(fh.name)
-        tmp.replace(self.path)
+        atomic_write_json(self.path, self.entries, indent=None)
         self._dirty = False
 
 
@@ -222,6 +218,19 @@ def unique_udids(devices: list[dict[str, Any]]) -> list[str]:
         if u and u not in seen:
             seen.append(u)
     return seen
+
+
+def resolve_default_udid(explicit_udid: str | None = None, *, devices: list[dict[str, Any]] | None = None) -> str:
+    """Resolve target UDID consistently across CLI, MCP, and fleet runners."""
+    candidate = explicit_udid or load_config().get("default_udid")
+    if candidate:
+        return validate_udid(candidate)
+    udids = unique_udids(devices if devices is not None else asyncio.run(list_usb_devices()))
+    if len(udids) == 1:
+        return validate_udid(udids[0])
+    raise ValueError(
+        f"Multiple or zero iOS devices found ({len(udids)}). Pass --udid/'udid' explicitly or run `ios-pilot init`."
+    )
 
 
 async def resolve_connection_type(udid: str, preference: str = "auto") -> str:
@@ -494,7 +503,8 @@ async def perform_transfer(
         captured: list[str] = []
         filtered_noise = 0
         deadline = time.monotonic() + min(max(seconds, 0.2), 60.0)
-        async with await create_using_usbmux(serial=udid, autopair=False, connection_type=conn_type) as conn:
+        async def _collect_syslog(conn: Any) -> dict[str, Any]:
+            nonlocal filtered_noise
             async with OsTraceService(conn) as stream:
                 async for entry in stream.syslog():
                     if time.monotonic() >= deadline or len(captured) >= max_lines:
@@ -510,13 +520,19 @@ async def perform_transfer(
                     if rx and not rx.search(line):
                         continue
                     captured.append(line)
-        return {
-            "lines": captured,
-            "count": len(captured),
-            "filtered_noise": filtered_noise,
-            "connection_type": conn_type,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-        }
+            return {
+                "lines": captured,
+                "count": len(captured),
+                "filtered_noise": filtered_noise,
+                "connection_type": conn_type,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            }
+
+        if sandbox_pool is not None:
+            async with sandbox_pool.lockdown_session(conn_type) as conn:
+                return await _collect_syslog(conn)
+        async with await create_using_usbmux(serial=udid, autopair=False, connection_type=conn_type) as conn:
+            return await _collect_syslog(conn)
 
     if action in ("processes", "launch", "kill"):
         from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo

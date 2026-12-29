@@ -14,7 +14,7 @@ import re
 import time
 from typing import Any
 
-from ios_pilot.frames import Frame, ScreenStream, crop_region, thumb_delta
+from ios_pilot.frames import Frame, ScreenStream, crop_region, needs_accurate_ocr, thumb_delta
 from ios_pilot.macros import build_patch_anchor, verify_patch_anchor
 from ios_pilot.safety import GuardHit, check_guard
 from ios_pilot.vision import Locator, normalized_text, stable_digest
@@ -217,9 +217,8 @@ class FlowEngine:
         self.actions_executed = 0
         self.self_heals = 0
 
-    def active_bundle(self) -> str:
-        info = self.c.get("/wda/activeAppInfo")
-        return str((info or {}).get("bundleId") or "")
+    def active_bundle(self, *, fresh: bool = False) -> str:
+        return self.c.active_bundle(ttl_sec=0.0 if fresh else 0.5)
 
     def to_px(self, pos: tuple[float, float]) -> dict[str, int]:
         x, y = normalize_point(pos)
@@ -237,9 +236,9 @@ class FlowEngine:
         start: Any,
         end: Any,
         *,
-        duration: float = 0.45,
-        hold: float = 0.05,
-        press: float = 0.035,
+        duration: float = 0.42,
+        hold: float = 0.04,
+        press: float = 0.03,
     ) -> None:
         if not 0 < duration <= 60 or not 0 <= hold <= 5:
             raise ValueError("Invalid swipe duration or hold")
@@ -247,13 +246,12 @@ class FlowEngine:
         dist = math.hypot(b["x"] - a["x"], b["y"] - a["y"])
         if dist <= 1e-3:
             raise ValueError("Swipe start and end points coincide")
-        velocity = dist / duration
-        self.c.drag_xy(
+        self.c.swipe_xy(
             a["x"],
             a["y"],
             b["x"],
             b["y"],
-            velocity=velocity,
+            duration=duration,
             press_duration=press,
             hold_duration=hold,
             timeout=duration + hold + 8.0,
@@ -347,7 +345,7 @@ class FlowEngine:
                 if guard and expected_bundle:
                     active = self.active_bundle()
                     if active != expected_bundle:
-                        lines = self.loc.ocr_lines(cur, accurate=False)
+                        lines = self.loc.ocr_lines(cur, accurate=needs_accurate_ocr(self.loc.languages))
                         hit = check_guard(
                             ocr_texts=[t for t, *_ in lines],
                             active_bundle=active,
@@ -427,7 +425,13 @@ class FlowEngine:
             or row.get("同时可见")
         )
         allow_dest = bool(row.get("allow_destructive"))
-        lines = ocr_lines if ocr_lines is not None else self.loc.ocr_lines(frame, accurate=False)
+        if expected_app and active_bundle is None:
+            active_bundle = self.active_bundle()
+        lines = (
+            ocr_lines
+            if ocr_lines is not None
+            else self.loc.ocr_lines(frame, accurate=needs_accurate_ocr(self.loc.languages))
+        )
         hit = check_guard(
             ocr_texts=[t for t, *_ in lines],
             active_bundle=active_bundle,
@@ -514,9 +518,9 @@ class FlowEngine:
                     allow_accurate_fallback=is_final_pass or bool(row.get("accurate")),
                     roi=roi,
                 )
-                # Only reuse OCR lines for safety guard when full-screen OCR was run;
-                # ROI OCR misses center-screen permission/payment dialogs.
-                ocr_lines_for_guard = ocr_lines if roi is None else None
+                # Reuse OCR lines for safety guard only when full-screen OCR was run AND matches CJK accuracy needs.
+                cjk_guard_ok = not needs_accurate_ocr(self.loc.languages) or needs_accurate_ocr(self.loc.languages, labels) or is_final_pass or bool(row.get("accurate"))
+                ocr_lines_for_guard = ocr_lines if (roi is None and cjk_guard_ok) else None
                 via = "ocr_roi" if roi is not None else "ocr"
             elif not force_visual and self.loc.models.is_available(self.loc.models.fast):
                 found = self.loc.ask_vlm(frame, labels[0], strong=False)
@@ -533,9 +537,11 @@ class FlowEngine:
                 if found:
                     via = "pruned_tree"
 
-            # L2: Local VLM fallback on timeout or explicit visual grounding (0 cloud tokens)
+            # L2: Local VLM fallback on timeout or explicit visual grounding (0 cloud tokens).
+            # Pure text assertions (assert_text/wait_for) stay OCR-only unless visual=True to avoid
+            # cold-starting 2GB local VLM just to verify absent text!
             if not found and (is_final_pass or force_visual):
-                allow_local_vlm = l2_ready and not bool(row.get("no_vlm"))
+                allow_local_vlm = l2_ready and not bool(row.get("no_vlm")) and (not is_text_assert or force_visual)
                 if allow_local_vlm:
                     if is_text_assert:
                         if self.loc.ask_vlm(frame, f"Clearly visible: {labels[0]}", strong=True, assertion=True):
@@ -547,11 +553,19 @@ class FlowEngine:
                     # Before escalating or failing, check if a guard prompt blocked the screen!
                     self._run_guard_if_needed(frame, step_index=idx + 1, row=row, ocr_lines=ocr_lines_for_guard)
                     if self.host_vision_fallback:
-                        ocr_raw = ocr_lines_for_guard if ocr_lines_for_guard is not None else self.loc.ocr_lines(frame, accurate=False)
+                        ocr_raw = (
+                            ocr_lines_for_guard
+                            if ocr_lines_for_guard is not None
+                            else self.loc.ocr_lines(frame, accurate=needs_accurate_ocr(self.loc.languages))
+                        )
                         reason = (
                             "Local VLM did not locate target; escalated to host LLM (L3)"
-                            if l2_ready
-                            else "Local VLM not installed on this host; escalated to host LLM (L3)"
+                            if allow_local_vlm
+                            else (
+                                "Text assertion not matched by OCR; escalated to host LLM (L3)"
+                                if is_text_assert
+                                else "Local VLM not installed on this host; escalated to host LLM (L3)"
+                            )
                         )
                         raise NeedsHostVisionError(
                             target=labels[0],
@@ -642,7 +656,7 @@ class FlowEngine:
 
         expected_app = row.get("应用") or row.get("app")
         if expected_app and action not in ("launch", "activate", "foreground"):
-            _eventually(lambda: self.active_bundle() == expected_app, timeout, f"foreground {expected_app}")
+            _eventually(lambda: self.active_bundle(fresh=True) == expected_app, timeout, f"foreground {expected_app}")
 
         t0 = time.monotonic()
         info: dict[str, Any] = {"index": idx + 1, "action": action, "via": "direct"}
@@ -658,7 +672,7 @@ class FlowEngine:
                 self.actions_executed += 1
             check_fg = row.get("检查前台", row.get("verify_foreground", True))
             if check_fg:
-                _eventually(lambda: self.active_bundle() == bundle, timeout, f"foreground {bundle}")
+                _eventually(lambda: self.active_bundle(fresh=True) == bundle, timeout, f"foreground {bundle}")
             info["bundle_id"] = bundle
 
         elif action == "url":
@@ -709,8 +723,8 @@ class FlowEngine:
 
         # --- Smart event-driven / visual / batched actions ---
         elif action == "wait_settled":
-            quiet_ms = float(row.get("quiet_ms", row.get("静止毫秒", 150.0)))
-            min_change = float(row.get("min_change", 1.2))
+            quiet_ms = float(row.get("quiet_ms", row.get("静止毫秒", 120.0)))
+            min_change = float(row.get("min_change", 1.5))
             _, changed = self.screen.wait_settled(
                 min_change=min_change,
                 quiet_ms=quiet_ms,

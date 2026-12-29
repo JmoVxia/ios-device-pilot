@@ -7,33 +7,16 @@ local L1/L2 self-healing (updating the macro in place), or escalates to L3 host 
 """
 from __future__ import annotations
 
-import base64
-import fcntl
 import json
 from pathlib import Path
 import re
-import tempfile
 import time
 from typing import Any
 
-from PIL import Image
-
-from ios_pilot.config import cache_subdir
-from ios_pilot.frames import Frame, crop_region, thumb_delta
+from ios_pilot.config import atomic_write_json, cache_subdir, file_lock
+from ios_pilot.frames import Frame, crop_region, encode_gray_patch, gray_patch_distance
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
-
-
-def _encode_gray(img: Image.Image) -> str:
-    return base64.b64encode(img.tobytes()).decode("ascii")
-
-
-def _patch_distance(img: Image.Image, raw_b64: str) -> float:
-    raw = base64.b64decode(raw_b64, validate=True)
-    expected = img.size[0] * img.size[1]
-    if len(raw) != expected:
-        raise ValueError(f"Patch byte length {len(raw)} != expected {expected}")
-    return thumb_delta(img, Image.frombytes("L", img.size, raw))
 
 
 def validate_macro_name(name: str) -> str:
@@ -81,15 +64,8 @@ def save_macro(name: str, payload: dict[str, Any]) -> Path:
     payload = dict(payload)
     payload["name"] = validate_macro_name(name)
     payload["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    with lock_file.open("a") as lfh:
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-        try:
-            with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=2)
-                tmp = Path(fh.name)
-            tmp.replace(path)
-        finally:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    with file_lock(lock_file, blocking=True):
+        atomic_write_json(path, payload, indent=2)
     return path
 
 
@@ -98,13 +74,9 @@ def delete_macro(name: str) -> bool:
     lock_file = path.with_suffix(".lock")
     if not path.is_file():
         return False
-    with lock_file.open("a") as lfh:
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-        try:
-            removed = path.is_file()
-            path.unlink(missing_ok=True)
-        finally:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    with file_lock(lock_file, blocking=True):
+        removed = path.is_file()
+        path.unlink(missing_ok=True)
     return removed
 
 
@@ -112,7 +84,7 @@ def build_patch_anchor(frame: Frame, point: tuple[float, float]) -> dict[str, An
     return {
         "point": [round(point[0], 5), round(point[1], 5)],
         "size": list(frame.size),
-        "region": _encode_gray(crop_region(frame.image, point[0], point[1])),
+        "region": encode_gray_patch(crop_region(frame.image, point[0], point[1])),
     }
 
 
@@ -123,7 +95,7 @@ def verify_patch_anchor(frame: Frame, anchor: dict[str, Any], *, max_delta: floa
     if not size or not pt or not region_b64 or list(frame.size) != list(size):
         return False, 999.0
     try:
-        dist = _patch_distance(crop_region(frame.image, float(pt[0]), float(pt[1])), str(region_b64))
+        dist = gray_patch_distance(crop_region(frame.image, float(pt[0]), float(pt[1])), str(region_b64))
     except (ValueError, TypeError, OSError):
         return False, 999.0
     return dist <= max_delta, round(dist, 3)

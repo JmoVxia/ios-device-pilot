@@ -35,7 +35,7 @@ from ios_pilot.config import (
 )
 from ios_pilot.diagnostics import classify_error
 from ios_pilot.flow import FlowEngine, GuardPausedError, NeedsHostVisionError, load_external_adapter, parse_step
-from ios_pilot.frames import ScreenStream
+from ios_pilot.frames import ScreenStream, needs_accurate_ocr
 from ios_pilot.macros import delete_macro, list_macros, load_macro, save_macro
 from ios_pilot.transfer import SandboxPool, discover_wda_runners, perform_transfer, resolve_connection_type
 from ios_pilot.tunnel import TunnelManager
@@ -151,6 +151,34 @@ class DeviceDaemon:
             meta["last_frame"] = str(shot)
         (box_dir / "context.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return str(box_dir)
+
+    def _pack_guard_pause(self, gp: GuardPausedError, *, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        box = self._save_blackbox(kind="guard", error_text=gp.hit.reason, events=events)
+        return {
+            "category": gp.hit.category,
+            "reason": gp.hit.reason,
+            "matched": gp.hit.matched,
+            "step_index": gp.step_index,
+            "active_bundle": gp.active_bundle,
+            "ocr": gp.ocr_lines,
+            "blackbox": box,
+        }
+
+    @staticmethod
+    def _pack_host_vision(nv: NeedsHostVisionError, *, macro: str | None = None) -> dict[str, Any]:
+        payload = nv.frame.jpeg_for_model(max_short_side=720, quality=60)
+        out: dict[str, Any] = {
+            "target": nv.target,
+            "reason": nv.reason,
+            "step_index": nv.step_index,
+            "active_bundle": nv.active_bundle,
+            "ocr": nv.ocr_lines,
+            "image_jpeg_b64": base64.b64encode(payload).decode("ascii"),
+            "image_bytes": len(payload),
+        }
+        if macro is not None:
+            out["macro"] = macro
+        return out
 
     async def start_wda(
         self,
@@ -279,8 +307,7 @@ class DeviceDaemon:
             if mode == "tree":
                 res: dict[str, Any] = {"window_size": size}
                 if req.get("include_app", True):
-                    info = runner.client.get("/wda/activeAppInfo")
-                    res["active_bundle"] = (info or {}).get("bundleId", "")
+                    res["active_bundle"] = runner.client.active_bundle(ttl_sec=0.5)
                 res["elements"] = runner.client.pruned_tree(size, max_elements=int(req.get("max_elements", 120)))
                 res["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
                 return res
@@ -294,10 +321,11 @@ class DeviceDaemon:
             if roi is not None:
                 res["roi"] = roi
             if req.get("include_app", True):
-                info = runner.client.get("/wda/activeAppInfo")
-                res["active_bundle"] = (info or {}).get("bundleId", "")
+                res["active_bundle"] = runner.client.active_bundle(ttl_sec=0.5)
             if mode in ("ocr", "both"):
-                lines = locator.ocr_lines(frame, accurate=accurate, roi=roi)
+                # Auto-use Accurate OCR for CJK languages since Apple Vision Fast OCR garbles CJK text.
+                use_accurate = accurate or (not bool(req.get("fast_only", False)) and needs_accurate_ocr(locator.languages))
+                lines = locator.ocr_lines(frame, accurate=use_accurate, roi=roi)
                 res["ocr"] = [
                     {"text": t, "x": round(x, 4), "y": round(y, 4)}
                     for t, x, y, _w, _h in lines
@@ -390,27 +418,9 @@ class DeviceDaemon:
                         )
                     )
             except GuardPausedError as gp:
-                box = self._save_blackbox(kind="guard", error_text=gp.hit.reason, events=engine.events)
-                paused = {
-                    "category": gp.hit.category,
-                    "reason": gp.hit.reason,
-                    "matched": gp.hit.matched,
-                    "step_index": gp.step_index,
-                    "active_bundle": gp.active_bundle,
-                    "ocr": gp.ocr_lines,
-                    "blackbox": box,
-                }
+                paused = self._pack_guard_pause(gp, events=engine.events)
             except NeedsHostVisionError as nv:
-                payload = nv.frame.jpeg_for_model(max_short_side=720, quality=60)
-                host_vision = {
-                    "target": nv.target,
-                    "reason": nv.reason,
-                    "step_index": nv.step_index,
-                    "active_bundle": nv.active_bundle,
-                    "ocr": nv.ocr_lines,
-                    "image_jpeg_b64": base64.b64encode(payload).decode("ascii"),
-                    "image_bytes": len(payload),
-                }
+                host_vision = self._pack_host_vision(nv)
             finally:
                 self.window_size = engine.size
                 self.total_actions += engine.actions_executed
@@ -479,28 +489,9 @@ class DeviceDaemon:
                 ok = True
                 save_macro(name, macro)
             except GuardPausedError as gp:
-                box = self._save_blackbox(kind="guard", error_text=gp.hit.reason, events=engine.events)
-                paused = {
-                    "category": gp.hit.category,
-                    "reason": gp.hit.reason,
-                    "matched": gp.hit.matched,
-                    "step_index": gp.step_index,
-                    "active_bundle": gp.active_bundle,
-                    "ocr": gp.ocr_lines,
-                    "blackbox": box,
-                }
+                paused = self._pack_guard_pause(gp, events=engine.events)
             except NeedsHostVisionError as nv:
-                payload = nv.frame.jpeg_for_model(max_short_side=720, quality=60)
-                host_vision = {
-                    "macro": name,
-                    "target": nv.target,
-                    "reason": nv.reason,
-                    "step_index": nv.step_index,
-                    "active_bundle": nv.active_bundle,
-                    "ocr": nv.ocr_lines,
-                    "image_jpeg_b64": base64.b64encode(payload).decode("ascii"),
-                    "image_bytes": len(payload),
-                }
+                host_vision = self._pack_host_vision(nv, macro=name)
             finally:
                 self.window_size = engine.size
                 self.total_actions += engine.actions_executed
@@ -537,20 +528,30 @@ class DeviceDaemon:
 
         def _work() -> dict[str, Any]:
             t0 = time.monotonic()
-            res = engine.continuous_scroll(
-                direction=str(req.get("direction", "up")),
-                start=req.get("start"),
-                end=req.get("end"),
-                count=int(req.get("count", 5)),
-                duration=float(req.get("duration", 0.42)),
-                interval=float(req.get("interval", 0.02)),
-                hold=float(req.get("hold", 0.03)),
-                stop_on_end=bool(req.get("stop_on_end", True)),
-                guard=bool(req.get("guard", False)),
-                expected_bundle=req.get("expected_bundle"),
-            )
-            self.total_actions += engine.actions_executed
-            self.actions_since_refresh += engine.actions_executed
+            paused: dict[str, Any] | None = None
+            res: dict[str, Any] = {}
+            ok = False
+            try:
+                res = engine.continuous_scroll(
+                    direction=str(req.get("direction", "up")),
+                    start=req.get("start"),
+                    end=req.get("end"),
+                    count=int(req.get("count", 5)),
+                    duration=float(req.get("duration", 0.42)),
+                    interval=float(req.get("interval", 0.02)),
+                    hold=float(req.get("hold", 0.03)),
+                    stop_on_end=bool(req.get("stop_on_end", True)),
+                    guard=bool(req.get("guard", False)),
+                    expected_bundle=req.get("expected_bundle"),
+                )
+                ok = True
+            except GuardPausedError as gp:
+                paused = self._pack_guard_pause(gp, events=engine.events)
+            finally:
+                self.total_actions += engine.actions_executed
+                self.actions_since_refresh += engine.actions_executed
+            res["ok"] = ok
+            res["paused_by_guard"] = paused
             res["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
             res["wda_settings_writes"] = runner.client.settings_writes
             return res
@@ -678,6 +679,9 @@ class DeviceDaemon:
         if op == "stop":
             self.stop_event.set()
             return {"stopping": True, "udid": self.udid}
+        if op == "power_sleep" and req.get("shutdown"):
+            # Bypass busy lock on explicit shutdown just like `stop` so slow/stuck commands never block exit.
+            return await self._op_power_sleep(req)
 
         if op == "transfer":
             params = req.get("params") or {}

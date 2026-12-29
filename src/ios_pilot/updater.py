@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any
@@ -15,7 +14,7 @@ import urllib.error
 import urllib.request
 
 from ios_pilot import __version__
-from ios_pilot.config import CACHE_DIR
+from ios_pilot.config import CACHE_DIR, atomic_write_json
 
 REPO_SLUG = "JmoVxia/ios-device-pilot"
 REPO_GIT_URL = f"https://github.com/{REPO_SLUG}.git"
@@ -91,11 +90,7 @@ def _read_cached_check() -> dict[str, Any] | None:
 
 
 def _write_cached_check(payload: dict[str, Any]) -> None:
-    path = _cache_file()
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-        tmp = Path(fh.name)
-    tmp.replace(path)
+    atomic_write_json(_cache_file(), payload, indent=2)
 
 
 def _refresh_in_background() -> None:

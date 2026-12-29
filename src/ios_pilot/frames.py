@@ -9,6 +9,7 @@ Thermal & latency guarantees:
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import socket
@@ -100,6 +101,37 @@ class Frame:
 def thumb_delta(a: Image.Image, b: Image.Image) -> float:
     diff = ImageChops.difference(a, b)
     return float(ImageStat.Stat(diff).mean[0])
+
+
+def encode_gray_patch(img: Image.Image) -> str:
+    return base64.b64encode(img.tobytes()).decode("ascii")
+
+
+def gray_patch_distance(img: Image.Image, raw_b64: str) -> float:
+    try:
+        raw = base64.b64decode(raw_b64, validate=True)
+        expected = img.size[0] * img.size[1]
+        if len(raw) != expected:
+            return 999.0
+        return thumb_delta(img, Image.frombytes("L", img.size, raw))
+    except (ValueError, TypeError, OSError):
+        return 999.0
+
+
+def has_cjk_language(languages: list[str] | tuple[str, ...]) -> bool:
+    return any(str(lang).lower().startswith(("zh", "ja", "ko")) for lang in (languages or ()))
+
+
+def needs_accurate_ocr(languages: list[str] | tuple[str, ...], targets: list[str] | None = None) -> bool:
+    """Apple Vision Fast OCR does not support CJK scripts (emits garbled Latin chars).
+
+    - When explicit targets are given: use Accurate immediately if any target has non-ASCII chars;
+      keep 30ms Fast OCR for pure-ASCII targets.
+    - When inspecting full screen (observe / guardrails): use Accurate when CJK languages are configured.
+    """
+    if targets is not None:
+        return any(any(ord(ch) > 127 for ch in str(t)) for t in targets)
+    return has_cjk_language(languages)
 
 
 def crop_region(image: Image.Image, x: float, y: float) -> Image.Image:
@@ -249,22 +281,22 @@ class ScreenStream:
         self,
         *,
         baseline: Frame | None = None,
-        min_change: float = 1.2,
-        quiet_delta: float = 0.65,
-        quiet_ms: float = 150.0,
+        min_change: float = 1.5,
+        quiet_delta: float = 0.9,
+        quiet_ms: float = 120.0,
         timeout: float = 3.0,
     ) -> tuple[Frame, bool]:
         """Event-driven wait: return immediately once screen changes and stays quiet for quiet_ms.
 
-        When baseline is omitted, waits a brief onset window (~0.35s) before concluding a static
+        When baseline is omitted, waits a brief onset window (~0.25s) before concluding a static
         screen is already settled so an animation that has not started its first frame yet is not
-        skipped prematurely.
+        skipped prematurely. Thresholds tolerate subtle MJPEG compression jitter.
         """
         start = time.monotonic()
         deadline = start + timeout
         prev = baseline or self.fresh(max_age_ms=150.0)
         changed = False
-        onset_deadline = start + min(0.35, timeout * 0.35) if baseline is None else deadline
+        onset_deadline = start + min(0.25, timeout * 0.25) if baseline is None else deadline
         quiet_since: float | None = None
 
         while time.monotonic() < deadline:

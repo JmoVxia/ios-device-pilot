@@ -18,7 +18,7 @@ from ios_pilot.config import ensure_daemon, load_config, rpc, validate_udid
 from ios_pilot.farm import run_fleet
 from ios_pilot.macros import delete_macro, list_macros
 from ios_pilot.simulator import simulator_action
-from ios_pilot.transfer import list_usb_devices, unique_udids
+from ios_pilot.transfer import list_usb_devices, resolve_default_udid, unique_udids
 from ios_pilot.updater import get_update_notice
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -249,12 +249,7 @@ def _resolve_udid(args: dict[str, Any]) -> str:
     candidate = args.get("udid") or cfg.get("default_udid")
     if candidate:
         return validate_udid(candidate)
-    udids = unique_udids(asyncio.run(list_usb_devices()))
-    if len(udids) == 1:
-        return validate_udid(udids[0])
-    raise ValueError(
-        f"Multiple or zero iOS devices found ({len(udids)}). Pass 'udid' explicitly or run `ios-pilot init`."
-    )
+    return resolve_default_udid(None, devices=asyncio.run(list_usb_devices()))
 
 
 def _ensure_wda_ready(udid: str, connection: str | None = None, warmup_vlm: bool = False) -> dict[str, Any]:
@@ -379,7 +374,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         res = rpc(
             udid,
             "observe",
-            timeout=15.0,
+            timeout=25.0,
             mode=mode,
             roi=args.get("roi"),
             accurate=bool(args.get("accurate", False)),

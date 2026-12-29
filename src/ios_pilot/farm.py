@@ -13,17 +13,11 @@ import time
 from typing import Any
 
 from ios_pilot.config import ensure_daemon, load_config, rpc
-from ios_pilot.transfer import list_usb_devices
+from ios_pilot.transfer import list_usb_devices, unique_udids
 
 
 def _unique_connected_udids() -> list[str]:
-    devices = asyncio.run(list_usb_devices())
-    seen: list[str] = []
-    for d in devices:
-        u = d["udid"]
-        if u not in seen:
-            seen.append(u)
-    return seen
+    return unique_udids(asyncio.run(list_usb_devices()))
 
 
 def _ensure_device_ready(udid: str, slot: int, connection: str) -> dict[str, Any]:
