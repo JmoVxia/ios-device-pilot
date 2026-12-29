@@ -1,0 +1,10 @@
+{
+  "name": "Settings continuous scroll demo",
+  "steps": [
+    {"activate": "com.apple.Preferences"},
+    {"wait_settled": 2.0},
+    {"continuous_scroll": {"direction": "up", "count": 4, "stop_on_end": true}},
+    {"continuous_scroll": {"direction": "down", "count": 4, "stop_on_end": true}},
+    {"screenshot": "settings_top"}
+  ]
+}

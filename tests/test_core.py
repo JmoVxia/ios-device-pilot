@@ -1,0 +1,249 @@
+"""Offline unit tests for ios-device-pilot core engine, guardrails, MJPEG stream, and MCP."""
+from __future__ import annotations
+
+import http.server
+import io
+import json
+from pathlib import Path
+import socket
+import threading
+import time
+import unittest
+
+from PIL import Image
+
+from ios_pilot.config import DEFAULT_WDA_SETTINGS, validate_udid
+from ios_pilot.flow import FlowEngine, GuardPausedError, parse_step
+from ios_pilot.frames import Frame, ScreenStream, read_next_jpeg
+from ios_pilot.mcp_server import TOOLS, handle_jsonrpc
+from ios_pilot.safety import check_guard
+from ios_pilot.transfer import normalize_sandbox_path
+from ios_pilot.vision import Locator, ModelManager
+from ios_pilot.wda import Client
+
+
+def _make_jpeg(color: tuple[int, int, int], size: tuple[int, int] = (120, 200)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+class FakeMJPEGServer:
+    """Local mock MJPEG server pushing continuous frames over one persistent TCP stream."""
+
+    def __init__(self):
+        self.frames = [_make_jpeg((10, 20, 30)), _make_jpeg((200, 50, 50)), _make_jpeg((200, 50, 50))]
+        self.connections = 0
+        self.disconnects = 0
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = self._sock.getsockname()[1]
+        self._sock.listen(5)
+        self._sock.settimeout(0.2)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket):
+        try:
+            conn.recv(1024)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: multipart/x-mixed-replace; boundary=--BoundaryString\r\n\r\n"
+            )
+            idx = 0
+            while not self._stop.is_set():
+                payload = self.frames[min(idx, len(self.frames) - 1)]
+                idx += 1
+                part = (
+                    b"--BoundaryString\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                    + payload
+                    + b"\r\n"
+                )
+                conn.sendall(part)
+                time.sleep(0.02)
+        except OSError:
+            pass
+        finally:
+            self.disconnects += 1
+            conn.close()
+
+    def close(self):
+        self._stop.set()
+        self._sock.close()
+
+
+class FakeWDAServer:
+    """Local mock WDA server tracking keep-alive reuse, settings writes, and actions."""
+
+    def __init__(self):
+        self.settings_writes = 0
+        self.requests: list[tuple[str, str]] = []
+        self.connections = 0
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def setup(self):
+                super().setup()
+                outer.connections += 1
+
+            def _reply(self, obj: dict):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                outer.requests.append(("GET", self.path))
+                if self.path.endswith("/appium/settings"):
+                    self._reply({"value": DEFAULT_WDA_SETTINGS})
+                elif self.path.endswith("/window/size"):
+                    self._reply({"value": {"width": 393, "height": 852}})
+                elif self.path.endswith("/activeAppInfo"):
+                    self._reply({"value": {"bundleId": "com.apple.Preferences"}})
+                else:
+                    self._reply({"value": {"ready": True}})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length) if length else b""
+                outer.requests.append(("POST", self.path))
+                if self.path == "/session":
+                    self._reply({"sessionId": "test-sid", "value": {"sessionId": "test-sid"}})
+                elif self.path.endswith("/appium/settings"):
+                    outer.settings_writes += 1
+                    self._reply({"value": {}})
+                else:
+                    self._reply({"value": {}})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self._thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class CoreTests(unittest.TestCase):
+    def test_udid_and_sandbox_validation(self):
+        self.assertEqual(validate_udid("ABCD1234-5678"), "ABCD1234-5678")
+        with self.assertRaises(ValueError):
+            validate_udid("bad/udid")
+        self.assertEqual(normalize_sandbox_path("Documents/a.zip"), "/Documents/a.zip")
+        with self.assertRaises(ValueError):
+            normalize_sandbox_path("../etc/passwd")
+
+    def test_safety_guardrails(self):
+        hit = check_guard(ocr_texts=["App 想要向您发送通知", "允许", "不允许"])
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.category, "permission_prompt")
+
+        hit2 = check_guard(ocr_texts=["确认删除", "取消"])
+        self.assertIsNotNone(hit2)
+        self.assertEqual(hit2.category, "destructive_or_payment")
+
+        hit3 = check_guard(ocr_texts=["Settings"], active_bundle="com.apple.springboard", expected_bundle="com.example.app")
+        self.assertIsNotNone(hit3)
+        self.assertEqual(hit3.category, "unexpected_system_overlay")
+
+        self.assertIsNone(check_guard(ocr_texts=["General", "Display", "Back"], active_bundle="com.apple.Preferences", expected_bundle="com.apple.Preferences"))
+
+    def test_persistent_mjpeg_ring_buffer_and_disconnect(self):
+        srv = FakeMJPEGServer()
+        stream = ScreenStream(srv.port)
+        try:
+            self.assertFalse(stream.active)
+            f1 = stream.fresh(max_age_ms=500.0)
+            self.assertTrue(stream.active)
+            self.assertEqual(srv.connections, 1)
+            t0 = time.monotonic()
+            f2 = stream.fresh(max_age_ms=500.0)
+            hot_ms = (time.monotonic() - t0) * 1000.0
+            self.assertLess(hot_ms, 50.0)
+            self.assertEqual(srv.connections, 1)
+            self.assertEqual(f1.size, (120, 200))
+            self.assertEqual(f2.size, (120, 200))
+            self.assertTrue(stream.disconnect())
+            self.assertFalse(stream.active)
+        finally:
+            stream.disconnect()
+            srv.close()
+
+    def test_wda_keep_alive_and_zero_per_action_settings_writes(self):
+        srv = FakeWDAServer()
+        mjpeg = FakeMJPEGServer()
+        client = Client(srv.port, settings=DEFAULT_WDA_SETTINGS)
+        stream = ScreenStream(mjpeg.port)
+        try:
+            client.connect()
+            self.assertEqual(srv.settings_writes, 1)
+            self.assertEqual(client.settings_writes, 1)
+
+            models = ModelManager({"fast_vision_model": "apple-vision", "strong_vision_model": "test"})
+            loc = Locator("unit-test", ["en-US"], models, cold=True)
+            engine = FlowEngine(
+                udid="TEST-UDID-0001",
+                client=client,
+                screen=stream,
+                locator=loc,
+                window_size={"width": 393, "height": 852},
+            )
+            # Pure coordinate taps + W3C batch must NOT connect MJPEG or write settings!
+            engine.run_steps(
+                [
+                    {"tap_xy": [0.5, 0.5]},
+                    {"batch": [{"tap_xy": [0.2, 0.3]}, {"wait": 0.01}, {"tap_xy": [0.8, 0.7]}]},
+                ]
+            )
+            self.assertFalse(stream.active)
+            self.assertEqual(mjpeg.connections, 0)
+            self.assertEqual(srv.settings_writes, 1)
+            self.assertEqual(srv.connections, 1)  # Single Keep-Alive TCP connection reused!
+            self.assertTrue(any(p.endswith("/actions") for _, p in srv.requests))
+        finally:
+            client.close()
+            stream.disconnect()
+            srv.close()
+            mjpeg.close()
+
+    def test_parse_bilingual_steps_and_mcp_protocol(self):
+        self.assertEqual(parse_step("切换 com.apple.Preferences")[0], "activate")
+        self.assertEqual(parse_step({"连续滑动": {"方向": "up", "次数": 3}})[0], "continuous_scroll")
+        self.assertEqual(parse_step({"action": "tap_xy", "value": [0.5, 0.5]})[0], "tap_xy")
+
+        init_resp = handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "ios-device-pilot")
+
+        list_resp = handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        self.assertEqual(len(list_resp["result"]["tools"]), len(TOOLS))
+        self.assertEqual(len(TOOLS), 8)
+
+        # Notifications must return None
+        self.assertIsNone(handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

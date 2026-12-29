@@ -1,0 +1,384 @@
+"""Zero-dependency Stdio JSON-RPC 2.0 MCP Server for ios-device-pilot.
+
+Talks directly to the per-device hot daemon over local UNIX socket:
+- Zero per-call subprocess startup
+- Zero per-action WDA settings flips
+- Built-in safety guardrails & 3-tier thermal power management
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+from ios_pilot import __version__
+from ios_pilot.config import ensure_daemon, load_config, rpc, validate_udid
+from ios_pilot.transfer import list_usb_devices
+
+PROTOCOL_VERSION = "2024-11-05"
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "device_status",
+        "description": (
+            "List connected USB iOS devices and inspect (or auto-start) the hot WDA session, "
+            "thermal power state (ACTIVE/COOLDOWN/DEEP_IDLE), and latency metrics."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string", "description": "Target device UDID (optional if default_udid configured)."},
+                "auto_start": {"type": "boolean", "description": "Start daemon and WDA if not yet running.", "default": False},
+            },
+        },
+    },
+    {
+        "name": "observe_screen",
+        "description": (
+            "Capture current device screen from the persistent MJPEG ring buffer (<15ms hot). "
+            "Default mode='ocr' returns compact text + normalized [0..1] coordinates to minimize tokens. "
+            "Use mode='image' or 'both' only when visual layout inspection is required."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string"},
+                "mode": {"type": "string", "enum": ["ocr", "image", "both"], "default": "ocr"},
+                "accurate": {"type": "boolean", "default": False},
+                "save_path": {"type": "string", "description": "Optional local path to save the frame."},
+            },
+        },
+    },
+    {
+        "name": "tap_or_locate",
+        "description": (
+            "Tap or long-press a UI element by normalized [x,y] point (zero MJPEG/settings overhead), "
+            "visible text (OCR/cache), accessibility_id, or visual description."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string"},
+                "target": {"type": "string", "description": "Visible text or visual description to locate and tap."},
+                "point": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "Direct normalized [x, y] in [0, 1] for zero-frame instant tap.",
+                },
+                "accessibility_id": {"type": "string"},
+                "long_press": {"type": "boolean", "default": False},
+                "duration": {"type": "number", "default": 0.8},
+                "visual": {"type": "boolean", "default": False, "description": "Force VLM visual grounding."},
+                "allow_guard": {"type": "boolean", "default": False, "description": "Allow tapping system permission/destructive dialogs."},
+                "timeout": {"type": "number", "default": 6.0},
+            },
+        },
+    },
+    {
+        "name": "batch_actions",
+        "description": (
+            "Execute a sequence of consecutive actions in one hot round-trip (like Skydive continuous execution). "
+            "Automatically pauses and returns live OCR context if a system permission prompt, destructive dialog, "
+            "or unexpected foreground switch occurs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string"},
+                "steps": {
+                    "type": "array",
+                    "description": (
+                        "Ordered action items, e.g. [{'launch':'com.apple.Preferences'}, {'wait_settled':2}, "
+                        "{'tap':'General'}, {'tap_xy':[0.5,0.5]}, {'type':'hello'}, {'swipe':[[0.5,0.8],[0.5,0.2]]}]."
+                    ),
+                },
+                "guard": {"type": "boolean", "default": True},
+                "out": {"type": "string", "description": "Optional output directory for screenshots and run.json."},
+            },
+            "required": ["steps"],
+        },
+    },
+    {
+        "name": "continuous_scroll",
+        "description": (
+            "Perform smooth, zero-token continuous scrolling with <5ms RAM-frame bottom detection. "
+            "Prefer this over repeated single swipes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string"},
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "default": "up"},
+                "count": {"type": "integer", "default": 5, "minimum": 1, "maximum": 60},
+                "duration": {"type": "number", "default": 0.42},
+                "interval": {"type": "number", "default": 0.02},
+                "stop_on_end": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "transfer_data",
+        "description": (
+            "Universal real-device data transfer and management: install .app/.ipa, list installed apps, "
+            "push/pull/list/remove files in any app sandbox container, launch/kill processes, or sample syslog."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string"},
+                "action": {
+                    "type": "string",
+                    "enum": ["install", "apps", "push", "pull", "list", "remove", "processes", "launch", "kill", "syslog"],
+                },
+                "bundle_id": {"type": "string"},
+                "local": {"type": "string"},
+                "remote": {"type": "string"},
+                "path": {"type": "string", "description": "Local .app/.ipa path for install."},
+                "search": {"type": "string"},
+                "overwrite": {"type": "boolean", "default": False},
+                "seconds": {"type": "number", "default": 3.0},
+                "process": {"type": "string"},
+                "regex": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "run_flow",
+        "description": "Execute a JSON flow file on the real device, with optional external project adapter plugin.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string"},
+                "flow_path": {"type": "string"},
+                "adapter": {"type": "string", "description": "Optional path to an external project adapter .py file."},
+                "out": {"type": "string"},
+                "cold": {"type": "boolean", "default": False},
+                "guard": {"type": "boolean", "default": True},
+            },
+            "required": ["flow_path"],
+        },
+    },
+    {
+        "name": "power_sleep",
+        "description": "Immediately drop the MJPEG video stream to cool down the device (deep=true also unloads local VLM).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string"},
+                "deep": {"type": "boolean", "default": False},
+            },
+        },
+    },
+]
+
+
+def _resolve_udid(args: dict[str, Any]) -> str:
+    cfg = load_config()
+    candidate = args.get("udid") or cfg.get("default_udid")
+    if candidate:
+        return validate_udid(candidate)
+    devices = asyncio.run(list_usb_devices())
+    if len(devices) == 1:
+        return validate_udid(devices[0]["udid"])
+    raise ValueError(
+        f"Multiple or zero USB devices found ({len(devices)}). Pass 'udid' explicitly or run `ios-pilot init`."
+    )
+
+
+def _ensure_wda_ready(udid: str) -> dict[str, Any]:
+    state = ensure_daemon(udid)
+    if state.get("mode") != "wda":
+        state = rpc(udid, "start", timeout=60.0)
+    return state
+
+
+def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+    if name == "device_status":
+        devices = asyncio.run(list_usb_devices())
+        out: dict[str, Any] = {"usb_devices": devices}
+        udid = args.get("udid") or load_config().get("default_udid") or (devices[0]["udid"] if len(devices) == 1 else None)
+        if udid:
+            try:
+                if args.get("auto_start"):
+                    out["session"] = _ensure_wda_ready(udid)
+                else:
+                    out["session"] = rpc(udid, "status", timeout=3.0)
+            except (FileNotFoundError, ConnectionRefusedError):
+                out["session"] = {"udid": udid, "running": False}
+        return [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}]
+
+    udid = _resolve_udid(args)
+
+    if name == "power_sleep":
+        res = rpc(udid, "power_sleep", timeout=5.0, deep=bool(args.get("deep", False)))
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+
+    if name == "transfer_data":
+        ensure_daemon(udid)
+        params = {k: v for k, v in args.items() if k != "udid" and v is not None}
+        res = rpc(udid, "transfer", timeout=float(params.get("timeout", 95.0)) + 5.0, params=params)
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    # All UI / visual tools require a hot WDA session.
+    _ensure_wda_ready(udid)
+
+    if name == "observe_screen":
+        mode = str(args.get("mode", "ocr"))
+        res = rpc(
+            udid,
+            "observe",
+            timeout=15.0,
+            mode=mode,
+            accurate=bool(args.get("accurate", False)),
+            save_path=args.get("save_path"),
+        )
+        blocks: list[dict[str, Any]] = []
+        img_b64 = res.pop("image_jpeg_b64", None)
+        blocks.append({"type": "text", "text": json.dumps(res, ensure_ascii=False)})
+        if img_b64:
+            blocks.append({"type": "image", "data": img_b64, "mimeType": "image/jpeg"})
+        return blocks
+
+    if name == "tap_or_locate":
+        if args.get("point"):
+            step: dict[str, Any] = {
+                "action": "long_press" if args.get("long_press") else "tap_xy",
+                "value": args["point"],
+                "duration": args.get("duration", 0.8),
+            }
+        elif args.get("accessibility_id") and not args.get("target"):
+            step = {"action": "element", "value": args["accessibility_id"], "timeout": args.get("timeout", 6.0)}
+        elif args.get("target"):
+            step = {
+                "action": "long_press" if args.get("long_press") else "tap",
+                "value": args["target"],
+                "accessibility_id": args.get("accessibility_id"),
+                "visual": bool(args.get("visual", False)),
+                "duration": args.get("duration", 0.8),
+                "timeout": args.get("timeout", 6.0),
+                "allow_guard": bool(args.get("allow_guard", False)),
+            }
+        else:
+            raise ValueError("tap_or_locate requires one of: point, target, or accessibility_id")
+        res = rpc(udid, "act", timeout=float(args.get("timeout", 6.0)) + 20.0, steps=[step], guard=not bool(args.get("allow_guard", False)))
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+
+    if name == "batch_actions":
+        steps = args.get("steps") or []
+        res = rpc(
+            udid,
+            "batch",
+            timeout=max(30.0, len(steps) * 12.0),
+            steps=steps,
+            guard=bool(args.get("guard", True)),
+            out=args.get("out"),
+        )
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+
+    if name == "continuous_scroll":
+        res = rpc(
+            udid,
+            "scroll",
+            timeout=60.0,
+            direction=args.get("direction", "up"),
+            count=int(args.get("count", 5)),
+            duration=float(args.get("duration", 0.42)),
+            interval=float(args.get("interval", 0.02)),
+            stop_on_end=bool(args.get("stop_on_end", True)),
+        )
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+
+    if name == "run_flow":
+        flow_path = Path(args["flow_path"]).expanduser().resolve()
+        spec = json.loads(flow_path.read_text(encoding="utf-8"))
+        steps = spec.get("步骤") or spec.get("steps")
+        if not steps:
+            raise ValueError(f"Flow file {flow_path} missing 'steps'/'步骤'")
+        res = rpc(
+            udid,
+            "run_flow",
+            timeout=300.0,
+            steps=steps,
+            spec=spec,
+            adapter=args.get("adapter"),
+            out=args.get("out"),
+            cold=bool(args.get("cold", False)),
+            guard=bool(args.get("guard", True)),
+            isolated_cache=True,
+        )
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    raise ValueError(f"Unknown MCP tool: {name}")
+
+
+def handle_jsonrpc(msg: dict[str, Any]) -> dict[str, Any] | None:
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    # Notifications have no id and expect no reply
+    if msg_id is None:
+        return None
+
+    try:
+        if method == "initialize":
+            client_proto = params.get("protocolVersion") or PROTOCOL_VERSION
+            result = {
+                "protocolVersion": client_proto,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "ios-device-pilot", "version": __version__},
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": TOOLS}
+        elif method == "tools/call":
+            tool_name = params.get("name", "")
+            tool_args = params.get("arguments") or {}
+            try:
+                content = handle_tool_call(tool_name, tool_args)
+                result = {"content": content, "isError": False}
+            except Exception as exc:
+                result = {
+                    "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
+                    "isError": True,
+                }
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+    except Exception as exc:
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"},
+        }
+
+
+def serve_stdio() -> int:
+    """Run newline-delimited JSON-RPC 2.0 MCP loop on stdin/stdout."""
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError as exc:
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
+            sys.stdout.write(json.dumps(err, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+
+        reply = handle_jsonrpc(msg)
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0

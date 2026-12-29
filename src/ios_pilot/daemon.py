@@ -1,0 +1,506 @@
+"""Per-UDID hot-session daemon with 3-tier thermal power state machine.
+
+Power states:
+- ACTIVE    : MJPEG ring-buffer stream connected (only when frames are needed).
+- COOLDOWN  : Entered automatically after `mjpeg_idle_disconnect_sec` (default 3s)
+              of no frame requests -> immediately drops MJPEG TCP socket so WDA halts
+              GPU video encoding with ZERO /appium/settings HTTP writes.
+- DEEP_IDLE : Entered after `model_idle_unload_sec` (default 10m) -> unloads local
+              llama-server to free RAM/GPU; WDA probes stay minimal (GET /status).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+import traceback
+from typing import Any
+
+from ios_pilot.config import device_dir, device_lock, load_config, validate_udid
+from ios_pilot.flow import FlowEngine, GuardPausedError, load_external_adapter, parse_step
+from ios_pilot.frames import ScreenStream
+from ios_pilot.transfer import discover_wda_runners, perform_transfer
+from ios_pilot.tunnel import TunnelManager
+from ios_pilot.vision import Locator, ModelManager
+from ios_pilot.wda import Runner, WDAError
+
+
+class DeviceDaemon:
+    def __init__(self, udid: str):
+        self.udid = validate_udid(udid)
+        self.cfg = load_config()
+        self.tunnel = TunnelManager(self.udid)
+        self.runner: Runner | None = None
+        self.screen: ScreenStream | None = None
+        self.models = ModelManager(self.cfg)
+        self.window_size: dict[str, int] | None = None
+        self._hot_locator: Locator | None = None
+        self.busy = asyncio.Lock()
+        self.stop_event = asyncio.Event()
+        self.watchdog_task: asyncio.Task | None = None
+
+        self.power_state = "COOLDOWN"
+        self.last_activity = time.monotonic()
+        self.total_actions = 0
+        self.actions_since_refresh = 0
+        self.mjpeg_disconnects = 0
+        self.model_unloads = 0
+        self._last_probe = 0.0
+
+    def _compute_power_state(self) -> str:
+        if self.screen is not None and self.screen.active:
+            return "ACTIVE"
+        idle = time.monotonic() - self.last_activity
+        if not self.models.local_running and idle >= float(self.cfg.get("model_idle_unload_sec", 600.0)):
+            return "DEEP_IDLE"
+        return "COOLDOWN"
+
+    def _ensure_hot_session(self) -> tuple[Runner, ScreenStream, dict[str, int], Locator]:
+        if self.runner is None or not self.runner.is_alive() or self.screen is None:
+            raise WDAError("WDA session is not running. Start it with `ios-pilot start` or `device_status`.")
+        if self.window_size is None:
+            self.window_size = self.runner.client.get("/window/size", scoped=False)
+        if self._hot_locator is None:
+            self._hot_locator = Locator(
+                context=["hot", self.udid, self.window_size],
+                languages=list(self.cfg.get("languages", ["zh-Hans", "en-US"])),
+                models=self.models,
+            )
+        return self.runner, self.screen, self.window_size, self._hot_locator
+
+    def _sync_transfer_bridge(self, loop: asyncio.AbstractEventLoop):
+        def _call(params: dict[str, Any]) -> dict[str, Any]:
+            fut = asyncio.run_coroutine_threadsafe(perform_transfer(self.udid, self.tunnel, params), loop)
+            return fut.result(timeout=float(params.get("timeout", 90.0)))
+        return _call
+
+    async def start_wda(self, runner_id: str | None = None, port: int | None = None, mjpeg_port: int | None = None) -> dict[str, Any]:
+        self.cfg = load_config()
+        resolved_runner = runner_id or self.cfg.get("wda_bundle_id") or ""
+        if not resolved_runner:
+            found = await discover_wda_runners(self.udid)
+            if not found:
+                raise RuntimeError(
+                    "No WebDriverAgent runner found on device and wda_bundle_id is unset. "
+                    "Install signed WDA or pass --runner / configure ~/.config/ios-pilot/config.json."
+                )
+            resolved_runner = found[0]
+
+        wda_port = int(port or self.cfg.get("wda_port", 8100))
+        mj_port = int(mjpeg_port or self.cfg.get("mjpeg_port", 9100))
+
+        if self.runner is not None:
+            if (resolved_runner, wda_port, mj_port) != self.runner.identity:
+                raise RuntimeError(
+                    f"WDA already running with {self.runner.identity}; stop it before changing runner/ports."
+                )
+            if self.runner.is_alive():
+                return self._status_dict()
+            await self.runner.recover()
+            return self._status_dict()
+
+        runner = Runner(
+            udid=self.udid,
+            tunnel_mgr=self.tunnel,
+            bundle_id=resolved_runner,
+            port=wda_port,
+            mjpeg_port=mj_port,
+            settings=dict(self.cfg.get("wda_settings", {})),
+        )
+        try:
+            await runner.start()
+        except BaseException:
+            await runner.close()
+            raise
+
+        self.runner = runner
+        self.screen = ScreenStream(mj_port)
+        self.window_size = await asyncio.to_thread(runner.client.get, "/window/size", scoped=False)
+        self._hot_locator = None
+        self.last_activity = time.monotonic()
+        self.power_state = "COOLDOWN"
+        return self._status_dict()
+
+    def _status_dict(self) -> dict[str, Any]:
+        self.power_state = self._compute_power_state()
+        base: dict[str, Any] = {
+            "udid": self.udid,
+            "pid": os.getpid(),
+            "mode": "wda" if self.runner is not None else "tunnel",
+            "power_state": self.power_state,
+            "busy": self.busy.locked(),
+            "tunnels": self.tunnel.generations,
+            "local_vlm_running": self.models.local_running,
+            "total_actions": self.total_actions,
+            "mjpeg_disconnects": self.mjpeg_disconnects,
+            "model_unloads": self.model_unloads,
+        }
+        if self.runner is not None:
+            base.update(
+                {
+                    "runner": self.runner.bundle_id,
+                    "session": self.runner.client.session,
+                    "port": self.runner.port,
+                    "mjpeg_port": self.runner.mjpeg_port,
+                    "wda_requests": self.runner.client.requests_count,
+                    "wda_settings_writes": self.runner.client.settings_writes,
+                    "wda_reconnects": self.runner.client.reconnects,
+                    "wda_restarts": self.runner.restarts,
+                    "session_refreshes": self.runner.session_refreshes,
+                    "mjpeg_active": bool(self.screen and self.screen.active),
+                    "recent_frames_ms": list(self.screen.recent_ms[-10:]) if self.screen else [],
+                    "window_size": self.window_size,
+                }
+            )
+        return base
+
+    async def _op_observe(self, req: dict[str, Any]) -> dict[str, Any]:
+        runner, screen, size, locator = self._ensure_hot_session()
+        mode = str(req.get("mode", "ocr"))
+        accurate = bool(req.get("accurate", False))
+        require_new = bool(req.get("require_new", False))
+
+        def _work() -> dict[str, Any]:
+            t0 = time.monotonic()
+            frame = screen.fresh(max_age_ms=120.0, require_new=require_new)
+            res: dict[str, Any] = {
+                "frame_ms": screen.recent_ms[-1] if screen.recent_ms else 0.0,
+                "size": list(frame.size),
+                "window_size": size,
+            }
+            if req.get("include_app", True):
+                info = runner.client.get("/wda/activeAppInfo")
+                res["active_bundle"] = (info or {}).get("bundleId", "")
+            if mode in ("ocr", "both"):
+                lines = locator.ocr_lines(frame, accurate=accurate)
+                res["ocr"] = [
+                    {"text": t, "x": round(x, 4), "y": round(y, 4)}
+                    for t, x, y, _w, _h in lines
+                ]
+            if mode in ("image", "both"):
+                max_side = int(req.get("max_short_side", 720))
+                quality = int(req.get("quality", 60))
+                payload = frame.jpeg_for_model(max_short_side=max_side, quality=quality)
+                res["image_jpeg_b64"] = base64.b64encode(payload).decode("ascii")
+                res["image_bytes"] = len(payload)
+            if req.get("save_path"):
+                out = Path(req["save_path"]).expanduser().resolve()
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if out.suffix.lower() in (".jpg", ".jpeg"):
+                    out.write_bytes(frame.raw_jpeg)
+                else:
+                    frame.image.save(out, format="PNG")
+                res["saved"] = str(out)
+            res["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+            return res
+
+        return await asyncio.to_thread(_work)
+
+    async def _op_execute_steps(self, req: dict[str, Any], loop: asyncio.AbstractEventLoop) -> dict[str, Any]:
+        runner, screen, size, hot_locator = self._ensure_hot_session()
+        steps = req.get("steps") or []
+        if not steps:
+            raise ValueError("steps must be a non-empty list")
+
+        cold = bool(req.get("cold", False))
+        guard = bool(req.get("guard", True))
+        out_dir = Path(req["out"]).expanduser().resolve() if req.get("out") else None
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+        spec = req.get("spec") or {"steps": steps}
+        adapter_path = req.get("adapter") or spec.get("适配器路径") or spec.get("adapter_path")
+        adapter = load_external_adapter(adapter_path, out_dir, self.udid, spec) if adapter_path else None
+
+        # Reuse hot locator for interactive/batch calls; isolated locator for full named flows or --cold.
+        use_locator = (
+            Locator(
+                context=[self.udid, size, spec.get("名称") or spec.get("name") or steps],
+                languages=list(spec.get("语言") or spec.get("languages") or self.cfg.get("languages", ["zh-Hans", "en-US"])),
+                models=self.models,
+                cold=cold,
+            )
+            if (cold or req.get("isolated_cache") or adapter is not None)
+            else hot_locator
+        )
+
+        engine = FlowEngine(
+            udid=self.udid,
+            client=runner.client,
+            screen=screen,
+            locator=use_locator,
+            window_size=size,
+            transfer_cb=self._sync_transfer_bridge(loop),
+            out_dir=out_dir,
+            adapter=adapter,
+            guard_enabled=guard,
+        )
+
+        def _work() -> dict[str, Any]:
+            t0 = time.monotonic()
+            paused: dict[str, Any] | None = None
+            ok = False
+            try:
+                engine.run_steps(steps, emit_progress=False)
+                ok = True
+            except GuardPausedError as gp:
+                paused = {
+                    "category": gp.hit.category,
+                    "reason": gp.hit.reason,
+                    "matched": gp.hit.matched,
+                    "step_index": gp.step_index,
+                    "active_bundle": gp.active_bundle,
+                    "ocr": gp.ocr_lines,
+                }
+            finally:
+                self.window_size = engine.size
+                self.total_actions += engine.actions_executed
+                self.actions_since_refresh += engine.actions_executed
+                use_locator.commit()
+
+            report: dict[str, Any] = {
+                "ok": ok,
+                "paused_by_guard": paused,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                "events": engine.events,
+                "wda_settings_writes": runner.client.settings_writes,
+                "recent_frames_ms": list(screen.recent_ms[-10:]),
+                "cache_hits": use_locator.hits,
+                "ocr_fast": use_locator.ocr_fast_calls,
+                "ocr_accurate": use_locator.ocr_accurate_calls,
+                "vlm_calls": self.models.calls,
+                "vlm_tokens": self.models.tokens,
+            }
+            if out_dir is not None:
+                (out_dir / "run.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                report["out"] = str(out_dir)
+            return report
+
+        return await asyncio.to_thread(_work)
+
+    async def _op_scroll(self, req: dict[str, Any], loop: asyncio.AbstractEventLoop) -> dict[str, Any]:
+        runner, screen, size, hot_locator = self._ensure_hot_session()
+        engine = FlowEngine(
+            udid=self.udid,
+            client=runner.client,
+            screen=screen,
+            locator=hot_locator,
+            window_size=size,
+            transfer_cb=self._sync_transfer_bridge(loop),
+            guard_enabled=bool(req.get("guard", False)),
+        )
+
+        def _work() -> dict[str, Any]:
+            t0 = time.monotonic()
+            res = engine.continuous_scroll(
+                direction=str(req.get("direction", "up")),
+                start=req.get("start"),
+                end=req.get("end"),
+                count=int(req.get("count", 5)),
+                duration=float(req.get("duration", 0.42)),
+                interval=float(req.get("interval", 0.02)),
+                hold=float(req.get("hold", 0.03)),
+                stop_on_end=bool(req.get("stop_on_end", True)),
+                guard=bool(req.get("guard", False)),
+                expected_bundle=req.get("expected_bundle"),
+            )
+            self.total_actions += engine.actions_executed
+            self.actions_since_refresh += engine.actions_executed
+            res["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+            res["wda_settings_writes"] = runner.client.settings_writes
+            return res
+
+        return await asyncio.to_thread(_work)
+
+    async def _op_power_sleep(self, req: dict[str, Any]) -> dict[str, Any]:
+        deep = bool(req.get("deep", False))
+        disconnected = False
+        unloaded = False
+        if self.screen is not None:
+            disconnected = self.screen.disconnect()
+            if disconnected:
+                self.mjpeg_disconnects += 1
+        if deep:
+            unloaded = self.models.close()
+            if unloaded:
+                self.model_unloads += 1
+        self.power_state = self._compute_power_state()
+        return {
+            "mjpeg_disconnected": disconnected,
+            "model_unloaded": unloaded,
+            "power_state": self.power_state,
+        }
+
+    async def _watchdog_loop(self) -> None:
+        """Enforces 3-tier thermal power states + idle session refresh + lightweight health probes."""
+        while not self.stop_event.is_set():
+            await asyncio.sleep(1.0)
+            if self.busy.locked():
+                continue
+
+            now = time.monotonic()
+            mjpeg_idle = float(self.cfg.get("mjpeg_idle_disconnect_sec", 3.0))
+            model_idle = float(self.cfg.get("model_idle_unload_sec", 600.0))
+            probe_interval = float(self.cfg.get("health_interval_idle_sec", 30.0))
+            refresh_actions = int(self.cfg.get("session_refresh_actions", 200))
+            refresh_sec = float(self.cfg.get("session_refresh_sec", 7200.0))
+
+            # Tier 2: COOLDOWN — drop MJPEG socket after 3s idle so WDA halts GPU frame encoding.
+            if self.screen is not None and self.screen.active:
+                if (now - self.screen.last_used) >= mjpeg_idle:
+                    if self.screen.disconnect():
+                        self.mjpeg_disconnects += 1
+                        self.power_state = "COOLDOWN"
+
+            # Tier 3: DEEP_IDLE — unload local llama-server after 10m idle to free RAM/GPU.
+            if self.models.unload_if_idle(model_idle):
+                self.model_unloads += 1
+                self.power_state = "DEEP_IDLE"
+
+            # Idle-boundary WDA session refresh (clears iOS memory fragmentation without interrupting work).
+            if self.runner is not None and (
+                self.actions_since_refresh >= refresh_actions
+                or (self.runner.session_created_at > 0 and (now - self.runner.session_created_at) >= refresh_sec)
+            ):
+                if not self.busy.locked():
+                    async with self.busy:
+                        try:
+                            if self.screen is not None and self.screen.active:
+                                self.screen.disconnect()
+                            await self.runner.refresh_session()
+                            self.actions_since_refresh = 0
+                        except Exception as exc:
+                            print("Idle session refresh failed:", exc, flush=True)
+
+            # Low-frequency lightweight probe (GET /status only — zero /appium/settings churn).
+            if self.runner is not None and (now - self._last_probe) >= probe_interval:
+                self._last_probe = now
+                if not self.busy.locked():
+                    async with self.busy:
+                        try:
+                            await self.runner.lightweight_probe()
+                        except Exception as exc:
+                            print("Lightweight probe failed, recovering:", exc, flush=True)
+                            try:
+                                if self.screen is not None:
+                                    self.screen.disconnect()
+                                await self.runner.recover()
+                                self.actions_since_refresh = 0
+                            except Exception as rec_exc:
+                                print("Recovery failed:", rec_exc, flush=True)
+
+    async def dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
+        op = req.get("op")
+        if req.get("udid") and req["udid"] != self.udid:
+            raise ValueError(f"UDID mismatch: daemon={self.udid}, req={req['udid']}")
+
+        if op == "ping":
+            return self._status_dict()
+        if op == "status":
+            return self._status_dict()
+
+        if op == "transfer":
+            params = req.get("params") or {}
+            timeout = float(params.get("timeout", 90.0))
+            return await asyncio.wait_for(perform_transfer(self.udid, self.tunnel, params), timeout=timeout)
+
+        if self.busy.locked():
+            raise RuntimeError(f"Device {self.udid} is currently executing another command")
+
+        async with self.busy:
+            self.last_activity = time.monotonic()
+            loop = asyncio.get_running_loop()
+
+            if op == "stop":
+                self.stop_event.set()
+                return {"stopping": True, "udid": self.udid}
+
+            if op == "start":
+                return await self.start_wda(
+                    runner_id=req.get("runner"),
+                    port=req.get("port"),
+                    mjpeg_port=req.get("mjpeg_port"),
+                )
+
+            if op == "power_sleep":
+                return await self._op_power_sleep(req)
+
+            if op == "observe":
+                return await self._op_observe(req)
+
+            if op == "scroll":
+                return await self._op_scroll(req, loop)
+
+            if op in ("act", "batch", "run_flow"):
+                return await self._op_execute_steps(req, loop)
+
+            raise ValueError(f"Unknown daemon op: {op}")
+
+    async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        def send(**fields: Any) -> None:
+            writer.write((json.dumps(fields, ensure_ascii=False) + "\n").encode("utf-8"))
+
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=10.0)
+            if not raw:
+                return
+            req = json.loads(raw)
+            result = await self.dispatch(req)
+            send(result=result)
+        except Exception as exc:
+            traceback.print_exc()
+            send(error=f"{type(exc).__name__}: {exc}")
+        finally:
+            with contextlib.suppress(ConnectionError, OSError):
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+    async def serve(self) -> None:
+        sock_path = device_dir(self.udid) / "daemon.sock"
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, self.stop_event.set)
+
+        # Open RSD tunnel eagerly so WDA start and DVT ops are instant.
+        await self.tunnel.provider()
+        sock_path.unlink(missing_ok=True)
+        self.watchdog_task = asyncio.create_task(self._watchdog_loop())
+        try:
+            server = await asyncio.start_unix_server(self.handle_client, path=str(sock_path), limit=4 * 1024 * 1024)
+            os.chmod(sock_path, 0o600)
+            async with server:
+                await self.stop_event.wait()
+        finally:
+            sock_path.unlink(missing_ok=True)
+            if self.watchdog_task is not None:
+                self.watchdog_task.cancel()
+                await asyncio.gather(self.watchdog_task, return_exceptions=True)
+            if self.screen is not None:
+                self.screen.disconnect()
+            self.models.close()
+            if self.runner is not None:
+                await self.runner.close()
+            await self.tunnel.close()
+
+
+def main() -> None:
+    import logging
+
+    logging.basicConfig(level=logging.ERROR)
+    os.umask(0o077)
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: python -m ios_pilot.daemon <UDID>")
+    udid = validate_udid(sys.argv[1])
+    with device_lock(udid, "daemon"):
+        asyncio.run(DeviceDaemon(udid).serve())
+
+
+if __name__ == "__main__":
+    main()

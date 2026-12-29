@@ -1,0 +1,10 @@
+{
+  "name": "Safari open and scroll demo",
+  "steps": [
+    {"url": "https://example.com"},
+    {"wait_settled": 3.0},
+    {"assert_text": "Example Domain", "timeout": 8},
+    {"continuous_scroll": {"direction": "up", "count": 3, "stop_on_end": true}},
+    {"screenshot": "safari_example"}
+  ]
+}

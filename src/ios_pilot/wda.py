@@ -1,0 +1,350 @@
+"""WebDriverAgent Keep-Alive client, W3C Actions batching, and Runner lifecycle.
+
+Key speed & thermal principles:
+- One persistent HTTP Keep-Alive connection per device (eliminates USB TCP churn).
+- Balanced WDA settings applied ONCE on session connect (zero per-action setting writes).
+- Read requests retry once on transient disconnect; mutating touch/click actions NEVER
+  blindly retry after transmission to avoid duplicate taps.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import http.client
+import json
+import threading
+import time
+from typing import Any
+from urllib.parse import quote
+
+
+class WDAError(RuntimeError):
+    pass
+
+
+class Client:
+    """Thread-safe HTTP Keep-Alive client for WebDriverAgent."""
+
+    def __init__(self, port: int, session: str | None = None, settings: dict[str, Any] | None = None):
+        self.port = port
+        self.session = session
+        self.default_settings = dict(settings or {})
+        self._lock = threading.RLock()
+        self._conn: http.client.HTTPConnection | None = None
+        self.settings_writes = 0
+        self.requests_count = 0
+        self.reconnects = 0
+
+    def _drop_conn(self) -> None:
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                self._conn.close()
+            self._conn = None
+
+    def _ensure_conn(self, timeout: float) -> http.client.HTTPConnection:
+        if self._conn is None:
+            self._conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        else:
+            self._conn.timeout = timeout
+            if self._conn.sock is not None:
+                with contextlib.suppress(OSError):
+                    self._conn.sock.settimeout(timeout)
+        return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop_conn()
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        timeout: float = 8.0,
+        *,
+        scoped: bool = True,
+        idempotent: bool | None = None,
+    ) -> dict[str, Any]:
+        if scoped:
+            if not self.session:
+                raise WDAError("Missing WDA session")
+            full_path = "/session/" + quote(self.session, safe="") + path
+        else:
+            full_path = path
+
+        is_idempotent = (method == "GET") if idempotent is None else idempotent
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+        }
+
+        with self._lock:
+            attempts = 2 if is_idempotent else 1
+            for attempt in range(attempts):
+                conn = self._ensure_conn(timeout)
+                had_existing_sock = conn.sock is not None
+                try:
+                    conn.request(method, full_path, data, headers)
+                except (OSError, http.client.HTTPException):
+                    # Connection was already stale before request went out: safe to reconnect once.
+                    self._drop_conn()
+                    self.reconnects += 1
+                    if had_existing_sock or attempt + 1 < attempts:
+                        conn = self._ensure_conn(timeout)
+                        conn.request(method, full_path, data, headers)
+                    else:
+                        raise
+
+                try:
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                except (OSError, http.client.HTTPException) as exc:
+                    self._drop_conn()
+                    self.reconnects += 1
+                    if is_idempotent and attempt + 1 < attempts:
+                        continue
+                    raise WDAError(f"{method} {full_path} disconnected mid-flight: {exc}") from exc
+
+                self.requests_count += 1
+                if resp.will_close:
+                    self._drop_conn()
+
+                try:
+                    result = json.loads(raw) if raw else {}
+                except ValueError as exc:
+                    raise WDAError(f"{full_path} HTTP {resp.status} non-JSON response") from exc
+
+                value = result.get("value")
+                if not 200 <= resp.status < 300 or (isinstance(value, dict) and value.get("error")):
+                    msg = value.get("message") if isinstance(value, dict) else str(value)
+                    raise WDAError(f"{full_path} HTTP {resp.status} {str(msg)[:360]}")
+                return result
+
+        raise WDAError(f"{method} {full_path} exhausted retries")
+
+    def get(self, path: str, **kw: Any) -> Any:
+        return self.request("GET", path, **kw).get("value")
+
+    def post(self, path: str, data: Any = None, **kw: Any) -> Any:
+        return self.request("POST", path, data if data is not None else {}, **kw).get("value")
+
+    def apply_settings(self, changes: dict[str, Any], *, verify: bool = False) -> None:
+        if not changes:
+            return
+        self.post("/appium/settings", {"settings": changes})
+        self.settings_writes += 1
+        if verify:
+            got = self.get("/appium/settings")
+            bad = {k: got.get(k) for k, v in changes.items() if got.get(k) != v}
+            if bad:
+                raise WDAError(f"WDA settings mismatch: {bad}")
+
+    def connect(self, settings: dict[str, Any] | None = None) -> str:
+        target_settings = dict(self.default_settings)
+        if settings:
+            target_settings.update(settings)
+        caps = {
+            "alwaysMatch": {
+                "waitForIdleTimeout": target_settings.get("waitForIdleTimeout", 0),
+                "shouldTerminateApp": False,
+            }
+        }
+        reply = self.request("POST", "/session", {"capabilities": caps}, timeout=15.0, scoped=False)
+        session_id = reply.get("sessionId") or (reply.get("value") or {}).get("sessionId")
+        if not session_id:
+            raise WDAError("WDA /session did not return sessionId")
+        self.session = session_id
+        # Apply balanced settings ONCE on session creation; no further flips during actions.
+        self.apply_settings(target_settings, verify=True)
+        return session_id
+
+    def actions(self, pointer_actions: list[dict[str, Any]], timeout: float = 15.0) -> Any:
+        """Submit a W3C Actions sequence in one HTTP round-trip."""
+        payload = {
+            "actions": [
+                {
+                    "type": "pointer",
+                    "id": "finger1",
+                    "parameters": {"pointerType": "touch"},
+                    "actions": pointer_actions,
+                }
+            ]
+        }
+        return self.post("/actions", payload, timeout=timeout)
+
+    def tap_xy(self, x: int, y: int, timeout: float = 6.0) -> Any:
+        return self.post("/wda/tap", {"x": x, "y": y}, timeout=timeout)
+
+    def long_press_xy(self, x: int, y: int, duration: float = 0.8, timeout: float = 10.0) -> Any:
+        return self.post("/wda/touchAndHold", {"x": x, "y": y, "duration": duration}, timeout=max(timeout, duration + 4))
+
+    def drag_xy(
+        self,
+        from_x: int,
+        from_y: int,
+        to_x: int,
+        to_y: int,
+        velocity: float,
+        press_duration: float = 0.04,
+        hold_duration: float = 0.05,
+        timeout: float = 12.0,
+    ) -> Any:
+        return self.post(
+            "/wda/pressAndDragWithVelocity",
+            {
+                "fromX": from_x,
+                "fromY": from_y,
+                "toX": to_x,
+                "toY": to_y,
+                "pressDuration": press_duration,
+                "velocity": velocity,
+                "holdDuration": hold_duration,
+            },
+            timeout=timeout,
+        )
+
+    def type_text(self, text: str, frequency: int = 60, timeout: float = 10.0) -> Any:
+        return self.post("/wda/keys", {"value": list(text), "frequency": frequency}, timeout=timeout)
+
+
+class Runner:
+    """Manages USB port forwarding + WDA XCTest runner process for a single device."""
+
+    def __init__(
+        self,
+        udid: str,
+        tunnel_mgr: Any,
+        bundle_id: str,
+        port: int,
+        mjpeg_port: int,
+        settings: dict[str, Any],
+    ):
+        self.udid = udid
+        self.tunnel_mgr = tunnel_mgr
+        self.bundle_id = bundle_id
+        self.port = port
+        self.mjpeg_port = mjpeg_port
+        self.settings = dict(settings)
+        self.identity = (bundle_id, port, mjpeg_port)
+        self.client = Client(port, settings=settings)
+        self._forwards: list[tuple[Any, asyncio.Task]] = []
+        self._test_task: asyncio.Task | None = None
+        self.started_at: float = 0.0
+        self.session_created_at: float = 0.0
+        self.restarts = 0
+        self.session_refreshes = 0
+        self.health_errors = 0
+
+    async def start(self) -> None:
+        from pymobiledevice3.tcp_forwarder import UsbmuxTcpForwarder
+
+        if self.port == self.mjpeg_port or any(not 1 <= p <= 65535 for p in (self.port, self.mjpeg_port)):
+            raise ValueError("WDA port and MJPEG port must be two distinct valid TCP ports")
+
+        for dest, local in ((8100, self.port), (9100, self.mjpeg_port)):
+            ready = asyncio.Event()
+            fwd = UsbmuxTcpForwarder(self.udid, dest, local, ready, usbmux_connection_type="USB")
+            task = asyncio.create_task(fwd.start("127.0.0.1"))
+            self._forwards.append((fwd, task))
+            waiter = asyncio.create_task(ready.wait())
+            try:
+                await asyncio.wait((task, waiter), timeout=4.0, return_when=asyncio.FIRST_COMPLETED)
+                if task.done():
+                    task.result()
+                if not ready.is_set():
+                    raise RuntimeError(f"USB port forward {dest}->{local} failed to become ready")
+            finally:
+                waiter.cancel()
+
+        await self.launch()
+        self.started_at = time.monotonic()
+
+    async def launch(self) -> None:
+        from pymobiledevice3.services.dvt.testmanaged.xcuitest import TestConfig, XCUITestService
+
+        provider = await self.tunnel_mgr.provider()
+        cfg = await TestConfig.create_for(provider, self.bundle_id)
+        executable = cfg.runner_app_info.get("CFBundleExecutable", "")
+        if "WebDriverAgent" not in executable:
+            raise ValueError(f"Target runner {self.bundle_id} is not WebDriverAgent (executable={executable})")
+        cfg.runner_app_env = {
+            "USE_PORT": "8100",
+            "MJPEG_SERVER_PORT": "9100",
+            "USE_IP": "127.0.0.1",
+        }
+        self._test_task = asyncio.create_task(XCUITestService(provider).run(cfg))
+        deadline = time.monotonic() + 28.0
+        while time.monotonic() < deadline:
+            if self._test_task.done():
+                self._test_task.result()
+                raise WDAError("WDA runner exited immediately after launch")
+            await asyncio.sleep(0.15)
+            try:
+                status = await asyncio.to_thread(self.client.get, "/status", scoped=False, timeout=1.2)
+                if isinstance(status, dict) and status.get("ready") and not self._test_task.done():
+                    await asyncio.to_thread(self.client.connect, self.settings)
+                    self.session_created_at = time.monotonic()
+                    return
+            except (OSError, http.client.HTTPException, WDAError):
+                continue
+        raise WDAError("Timed out waiting for WDA readiness. Check unlock state, Developer Mode, and signing.")
+
+    def is_alive(self) -> bool:
+        if self._test_task is None or self._test_task.done():
+            return False
+        if any(task.done() for _, task in self._forwards):
+            return False
+        return True
+
+    async def lightweight_probe(self) -> dict[str, Any]:
+        """Minimal-cost probe using GET /status (no settings or source queries)."""
+        if not self.is_alive():
+            raise WDAError("WDA runner or USB forwarder stopped")
+        status = await asyncio.to_thread(self.client.get, "/status", scoped=False, timeout=3.0)
+        if not isinstance(status, dict) or not status.get("ready"):
+            raise WDAError("WDA /status reported not ready")
+        return status
+
+    async def refresh_session(self) -> str:
+        """Gracefully recycle WDA session during idle periods to clear iOS memory fragmentation."""
+        if self.client.session:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self.client.request, "DELETE", "", timeout=3.0)
+        sid = await asyncio.to_thread(self.client.connect, self.settings)
+        self.session_created_at = time.monotonic()
+        self.session_refreshes += 1
+        return sid
+
+    async def recover(self) -> None:
+        self.health_errors += 1
+        try:
+            if self.is_alive():
+                await self.refresh_session()
+                self.restarts += 1
+                return
+        except Exception:
+            pass
+        await self.stop_test()
+        await self.tunnel_mgr.reconnect()
+        await self.launch()
+        self.restarts += 1
+
+    async def stop_test(self) -> None:
+        if self._test_task is not None:
+            self._test_task.cancel()
+            await asyncio.gather(self._test_task, return_exceptions=True)
+            self._test_task = None
+
+    async def close(self) -> None:
+        if self.client.session:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self.client.request, "DELETE", "", timeout=2.5)
+        self.client.close()
+        await self.stop_test()
+        for fwd, task in self._forwards:
+            with contextlib.suppress(Exception):
+                fwd.stop()
+        if self._forwards:
+            await asyncio.gather(*(task for _, task in self._forwards), return_exceptions=True)
+        self._forwards.clear()

@@ -1,0 +1,326 @@
+"""Lazy persistent MJPEG ring buffer (latest-frame only), zero-copy JPEG & fast OCR.
+
+Thermal & latency guarantees:
+- Pure coordinate taps NEVER connect to MJPEG.
+- When visual inspection is requested, opens ONE persistent MJPEG TCP connection and
+  keeps ONLY the newest frame in RAM (old frames dropped immediately -> zero backlog).
+- Calling disconnect() drops the TCP socket so WDA stops encoding frames immediately
+  with ZERO /appium/settings HTTP writes.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import socket
+import sys
+import threading
+import time
+from typing import Any
+
+from PIL import Image, ImageChops, ImageStat
+
+from ios_pilot.config import find_asset_dir
+
+
+def read_next_jpeg(stream: Any) -> bytes:
+    """Read a single JPEG payload from a continuous MJPEG multipart stream."""
+    size = 0
+    for _ in range(64):
+        row = stream.readline(4096)
+        if not row:
+            raise EOFError("MJPEG stream closed")
+        low = row.lower()
+        if low.startswith(b"content-length:"):
+            size = int(row.split(b":", 1)[1].strip())
+        elif row in (b"\r\n", b"\n") and size > 0:
+            break
+    if not 0 < size <= 24 * 1024 * 1024:
+        raise IOError(f"Invalid MJPEG frame size: {size}")
+    data = stream.read(size)
+    if len(data) != size or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        raise IOError("Incomplete or corrupted MJPEG JPEG frame")
+    return data
+
+
+def read_single_http_jpeg(port: int, timeout: float = 3.0) -> bytes:
+    """Fallback one-shot JPEG read when persistent streaming is disabled."""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        with sock.makefile("rb") as stream:
+            header = stream.readline(2048)
+            if not header.startswith(b"HTTP/1.") or header.split()[1] != b"200":
+                raise IOError("MJPEG server did not return HTTP 200")
+            return read_next_jpeg(stream)
+
+
+class Frame:
+    """Lazy-decoded frame container preserving raw JPEG bytes to avoid re-encoding."""
+
+    __slots__ = ("raw_jpeg", "timestamp", "seq", "_image", "_thumb")
+
+    def __init__(self, raw_jpeg: bytes, timestamp: float, seq: int = 0):
+        self.raw_jpeg = raw_jpeg
+        self.timestamp = timestamp
+        self.seq = seq
+        self._image: Image.Image | None = None
+        self._thumb: Image.Image | None = None
+
+    @property
+    def image(self) -> Image.Image:
+        if self._image is None:
+            with Image.open(io.BytesIO(self.raw_jpeg), formats=["JPEG"]) as img:
+                img.load()
+                self._image = img.convert("RGB")
+        return self._image
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return self.image.size
+
+    @property
+    def thumb(self) -> Image.Image:
+        if self._thumb is None:
+            self._thumb = self.image.convert("L").resize((48, 88), Image.Resampling.BOX)
+        return self._thumb
+
+    def jpeg_for_model(self, max_short_side: int = 720, quality: int = 60) -> bytes:
+        img = self.image
+        short_side = min(img.size)
+        if short_side <= max_short_side and len(self.raw_jpeg) <= 180_000:
+            return self.raw_jpeg
+        scale = min(1.0, max_short_side / short_side)
+        if scale < 1.0:
+            new_size = (max(1, round(img.size[0] * scale)), max(1, round(img.size[1] * scale)))
+            img = img.resize(new_size, Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
+
+
+def thumb_delta(a: Image.Image, b: Image.Image) -> float:
+    diff = ImageChops.difference(a, b)
+    return float(ImageStat.Stat(diff).mean[0])
+
+
+def crop_region(image: Image.Image, x: float, y: float) -> Image.Image:
+    w, h = image.size
+    left = max(0, int(w * (x - 0.14)))
+    top = max(0, int(h * (y - 0.035)))
+    right = min(w, int(w * (x + 0.14)))
+    bottom = min(h, int(h * (y + 0.035)))
+    if right <= left or bottom <= top:
+        return image.convert("L").resize((44, 16), Image.Resampling.BOX)
+    return image.crop((left, top, right, bottom)).convert("L").resize((44, 16), Image.Resampling.BOX)
+
+
+class ScreenStream:
+    """Lazy persistent MJPEG reader storing only the newest frame in memory."""
+
+    def __init__(self, port: int):
+        self.port = port
+        self._cond = threading.Condition()
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._latest: Frame | None = None
+        self._seq = 0
+        self._error: Exception | None = None
+        self.last_used: float = 0.0
+        self.connected = False
+        self.frames_received = 0
+        self.recent_ms: list[float] = []
+
+    def _record_ms(self, ms: float) -> None:
+        self.recent_ms.append(round(ms, 2))
+        if len(self.recent_ms) > 100:
+            self.recent_ms = self.recent_ms[-100:]
+
+    def _reader_loop(self) -> None:
+        while not self._stop.is_set():
+            sock: socket.socket | None = None
+            try:
+                sock = socket.create_connection(("127.0.0.1", self.port), timeout=4.0)
+                sock.settimeout(4.0)
+                with self._cond:
+                    self._sock = sock
+                    self.connected = True
+                    self._error = None
+                sock.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+                with sock.makefile("rb") as stream:
+                    status_line = stream.readline(2048)
+                    if not status_line.startswith(b"HTTP/1.") or status_line.split()[1] != b"200":
+                        raise IOError(f"MJPEG bad status: {status_line!r}")
+                    # Consume HTTP response headers up to blank line
+                    for _ in range(40):
+                        hdr = stream.readline(2048)
+                        if not hdr or hdr in (b"\r\n", b"\n"):
+                            break
+                    while not self._stop.is_set():
+                        raw = read_next_jpeg(stream)
+                        now = time.monotonic()
+                        with self._cond:
+                            self._seq += 1
+                            self.frames_received += 1
+                            self._latest = Frame(raw, now, self._seq)
+                            self._error = None
+                            self._cond.notify_all()
+            except Exception as exc:
+                if self._stop.is_set():
+                    break
+                with self._cond:
+                    self._error = exc
+                    self.connected = False
+                    self._cond.notify_all()
+                time.sleep(0.15)
+            finally:
+                with self._cond:
+                    if self._sock is sock:
+                        self._sock = None
+                    self.connected = False
+                if sock is not None:
+                    with contextlib.suppress(Exception):
+                        sock.close()
+
+    def connect(self) -> None:
+        with self._cond:
+            self.last_used = time.monotonic()
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._error = None
+            self._thread = threading.Thread(target=self._reader_loop, name=f"mjpeg-{self.port}", daemon=True)
+            self._thread.start()
+
+    def disconnect(self) -> bool:
+        """Immediately tear down the MJPEG socket so WDA halts GPU frame encoding."""
+        was_running = False
+        with self._cond:
+            was_running = self._thread is not None and self._thread.is_alive()
+            self._stop.set()
+            sock = self._sock
+            self._sock = None
+            self.connected = False
+            self._latest = None
+            self._cond.notify_all()
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(Exception):
+                sock.close()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.5)
+        self._thread = None
+        return was_running
+
+    @property
+    def active(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
+
+    def fresh(self, max_age_ms: float = 120.0, timeout: float = 3.5, require_new: bool = False) -> Frame:
+        """Return the latest frame from RAM (<15ms hot), lazily connecting if idle."""
+        begin = time.monotonic()
+        self.connect()
+        deadline = begin + timeout
+        min_seq = self._seq + 1 if require_new else 0
+
+        with self._cond:
+            while True:
+                now = time.monotonic()
+                latest = self._latest
+                if latest is not None and latest.seq >= min_seq:
+                    age_ms = (now - latest.timestamp) * 1000.0
+                    if age_ms <= max_age_ms or not require_new and age_ms <= max(max_age_ms, 180.0):
+                        self.last_used = now
+                        self._record_ms((now - begin) * 1000.0)
+                        return latest
+                remaining = deadline - now
+                if remaining <= 0:
+                    err = self._error
+                    raise TimeoutError(f"Timed out waiting for fresh MJPEG frame ({err or 'no frame received'})")
+                self._cond.wait(timeout=min(remaining, 0.2))
+
+    def wait_settled(
+        self,
+        *,
+        baseline: Frame | None = None,
+        min_change: float = 1.2,
+        quiet_delta: float = 0.65,
+        quiet_ms: float = 150.0,
+        timeout: float = 3.0,
+    ) -> tuple[Frame, bool]:
+        """Event-driven wait: return immediately once screen changes and stays quiet for quiet_ms."""
+        start = time.monotonic()
+        deadline = start + timeout
+        prev = baseline or self.fresh(max_age_ms=150.0)
+        changed = baseline is None
+        quiet_since: float | None = None
+
+        while time.monotonic() < deadline:
+            time.sleep(0.035)
+            cur = self.fresh(max_age_ms=120.0)
+            diff = thumb_delta(prev.thumb, cur.thumb)
+            if not changed:
+                if diff >= min_change:
+                    changed = True
+                    quiet_since = None
+            else:
+                if diff <= quiet_delta:
+                    if quiet_since is None:
+                        quiet_since = time.monotonic()
+                    elif (time.monotonic() - quiet_since) * 1000.0 >= quiet_ms:
+                        return cur, True
+                else:
+                    quiet_since = None
+            prev = cur
+
+        return self.fresh(max_age_ms=150.0), changed
+
+
+def recognize_ocr(
+    raw_jpeg: bytes,
+    languages: list[str],
+    *,
+    accurate: bool = False,
+) -> list[tuple[str, float, float, float, float]]:
+    """Run native macOS Vision OCR directly on raw JPEG bytes (zero PIL re-encode)."""
+    vision_dir = find_asset_dir("vision")
+    if vision_dir.exists() and str(vision_dir) not in sys.path:
+        sys.path.append(str(vision_dir))
+
+    import objc
+    import Vision
+    from Foundation import NSData, NSDictionary
+
+    with objc.autorelease_pool():
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        level = (
+            Vision.VNRequestTextRecognitionLevelAccurate
+            if accurate
+            else Vision.VNRequestTextRecognitionLevelFast
+        )
+        req.setRecognitionLevel_(level)
+        req.setUsesLanguageCorrection_(False)
+        req.setRecognitionLanguages_(languages)
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(
+            NSData.dataWithBytes_length_(raw_jpeg, len(raw_jpeg)),
+            NSDictionary.dictionary(),
+        )
+        ok, err = handler.performRequests_error_([req], None)
+        if not ok:
+            raise RuntimeError(f"macOS Vision OCR failed: {err}")
+        results: list[tuple[str, float, float, float, float]] = []
+        for obs in req.results() or []:
+            candidates = obs.topCandidates_(1)
+            if candidates:
+                box = obs.boundingBox()
+                results.append(
+                    (
+                        str(candidates[0].string()),
+                        float(box.origin.x + box.size.width / 2.0),
+                        float(1.0 - box.origin.y - box.size.height / 2.0),
+                        float(box.size.width),
+                        float(box.size.height),
+                    )
+                )
+        return results

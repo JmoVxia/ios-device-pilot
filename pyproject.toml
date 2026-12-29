@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ios-device-pilot"
+version = "0.2.0"
+description = "High-speed, low-power, zero-stall real iOS device automation engine with native MCP server and cross-agent Skill."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+keywords = ["ios", "automation", "mcp", "webdriveragent", "real-device", "testing", "ai-agent"]
+dependencies = [
+    "pymobiledevice3>=4.0.0",
+    "pillow>=10.0.0",
+    "pyobjc-framework-Vision>=10.0; sys_platform == 'darwin'",
+]
+
+[project.scripts]
+ios-pilot = "ios_pilot.cli:entry"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ios_pilot = ["skill/SKILL.md"]

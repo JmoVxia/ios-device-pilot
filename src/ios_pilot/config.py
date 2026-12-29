@@ -1,0 +1,230 @@
+"""Configuration, paths, device locking, and local UNIX-socket RPC.
+
+All machine-specific and personal identifiers live exclusively in
+~/.config/ios-pilot/config.json or environment variables, never in source code.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+
+CONFIG_DIR = Path.home() / ".config" / "ios-pilot"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+CACHE_DIR = Path(os.environ.get("IOS_PILOT_CACHE_DIR", Path.home() / "Library" / "Caches" / "ios-pilot"))
+LEGACY_CACHE_DIR = Path.home() / "Library" / "Caches" / "ios-qa"
+
+# Balanced WDA settings written ONCE on session creation (zero per-action setting flips).
+DEFAULT_WDA_SETTINGS: dict[str, Any] = {
+    "waitForIdleTimeout": 0,
+    "animationCoolOffTimeout": 0,
+    "snapshotMaxDepth": 25,
+    "mjpegServerFramerate": 12,
+    "mjpegServerScreenshotQuality": 50,
+    "mjpegScalingFactor": 60,
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "default_udid": "",
+    "wda_bundle_id": "",
+    "wda_port": 8100,
+    "mjpeg_port": 9100,
+    "mjpeg_idle_disconnect_sec": 3.0,
+    "model_idle_unload_sec": 600.0,
+    "session_refresh_actions": 200,
+    "session_refresh_sec": 7200.0,
+    "health_interval_idle_sec": 30.0,
+    "fast_vision_model": "apple-vision",
+    "strong_vision_model": "Qwen3VL-2B-Instruct-Q4_K_M",
+    "vision_url": "",
+    "vision_api_key_env": "",
+    "allow_remote_vision": False,
+    "auto_enable_local_vlm": True,
+    "languages": ["zh-Hans", "en-US"],
+    "wda_settings": DEFAULT_WDA_SETTINGS,
+}
+
+_UDID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+
+def load_config() -> dict[str, Any]:
+    cfg: dict[str, Any] = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_FILE.is_file():
+        try:
+            user_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(user_cfg, dict):
+                wda_override = user_cfg.pop("wda_settings", None)
+                cfg.update(user_cfg)
+                if isinstance(wda_override, dict):
+                    cfg["wda_settings"].update(wda_override)
+        except (OSError, ValueError):
+            pass
+
+    env_map = {
+        "IOS_PILOT_UDID": "default_udid",
+        "IOS_QA_UDID": "default_udid",
+        "IOS_PILOT_WDA_BUNDLE_ID": "wda_bundle_id",
+        "IOS_QA_RUNNER": "wda_bundle_id",
+        "FAST_VISION_MODEL": "fast_vision_model",
+        "STRONG_VISION_MODEL": "strong_vision_model",
+        "IOS_PILOT_VISION_URL": "vision_url",
+        "IOS_QA_VISION_URL": "vision_url",
+    }
+    for env_key, cfg_key in env_map.items():
+        val = os.getenv(env_key)
+        if val:
+            cfg[cfg_key] = val
+
+    if os.getenv("IOS_PILOT_ALLOW_REMOTE_VISION") in ("1", "true", "TRUE"):
+        cfg["allow_remote_vision"] = True
+    if os.getenv("IOS_PILOT_WDA_PORT"):
+        cfg["wda_port"] = int(os.environ["IOS_PILOT_WDA_PORT"])
+    if os.getenv("IOS_PILOT_MJPEG_PORT"):
+        cfg["mjpeg_port"] = int(os.environ["IOS_PILOT_MJPEG_PORT"])
+    return cfg
+
+
+def save_config(updates: dict[str, Any]) -> Path:
+    CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    current = {}
+    if CONFIG_FILE.is_file():
+        try:
+            current = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            current = {}
+    current.update(updates)
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(CONFIG_FILE)
+    return CONFIG_FILE
+
+
+def validate_udid(udid: str | None) -> str:
+    resolved = (udid or load_config().get("default_udid") or "").strip()
+    if not resolved or not _UDID_RE.fullmatch(resolved):
+        raise ValueError("Missing or invalid device UDID. Pass --udid or configure default_udid via `ios-pilot init`.")
+    return resolved
+
+
+def device_dir(udid: str) -> Path:
+    udid = validate_udid(udid)
+    folder = CACHE_DIR / "devices" / udid
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
+
+
+def cache_subdir(name: str) -> Path:
+    folder = CACHE_DIR / name
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
+
+
+def find_asset_dir(name: str) -> Path:
+    """Locate cached runtime assets (e.g. 'model', 'vision'), reusing legacy cache if present."""
+    primary = CACHE_DIR / name
+    if primary.exists():
+        return primary
+    legacy = LEGACY_CACHE_DIR / name
+    if legacy.exists():
+        return legacy
+    primary.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return primary
+
+
+def resolve_python_executable() -> str:
+    """Prefer current Python when pymobiledevice3 is importable, else fallback to uv tool env."""
+    try:
+        import pymobiledevice3  # noqa: F401
+        return sys.executable
+    except ImportError:
+        pass
+    candidates = [
+        Path.home() / ".local" / "share" / "uv" / "tools" / "ios-device-pilot" / "bin" / "python",
+        Path.home() / ".local" / "share" / "uv" / "tools" / "pymobiledevice3" / "bin" / "python",
+    ]
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return sys.executable
+
+
+@contextlib.contextmanager
+def device_lock(udid: str, name: str = "use"):
+    path = device_dir(udid) / f"{name}.lock"
+    with path.open("a") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"Device {udid} is busy ({name} lock held); refusing concurrent access.") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def rpc(udid: str, op: str, timeout: float = 20.0, **fields: Any) -> dict[str, Any]:
+    sock_path = device_dir(udid) / "daemon.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(sock_path))
+        payload = json.dumps({"op": op, "udid": udid, **fields}, ensure_ascii=False) + "\n"
+        sock.sendall(payload.encode("utf-8"))
+        with sock.makefile("rb") as reader:
+            for raw in reader:
+                data = json.loads(raw)
+                if "line" in data:
+                    print(data["line"], flush=True)
+                elif "error" in data:
+                    raise RuntimeError(data["error"])
+                elif "result" in data:
+                    return data["result"]
+    raise RuntimeError("Daemon connection terminated mid-operation. Inspect device state before retrying actions.")
+
+
+def ensure_daemon(udid: str, startup_timeout: float = 20.0) -> dict[str, Any]:
+    udid = validate_udid(udid)
+    with device_lock(udid, "startup"):
+        try:
+            return rpc(udid, "ping", timeout=2.0)
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+            pass
+
+        log_path = device_dir(udid) / "daemon.log"
+        py = resolve_python_executable()
+        env = dict(os.environ)
+        pkg_root = str(Path(__file__).resolve().parents[1])
+        existing_pp = env.get("PYTHONPATH", "")
+        if pkg_root not in existing_pp.split(os.pathsep):
+            env["PYTHONPATH"] = pkg_root + (os.pathsep + existing_pp if existing_pp else "")
+
+        with log_path.open("ab") as log_file:
+            proc = subprocess.Popen(
+                [py, "-u", "-m", "ios_pilot.daemon", udid],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=log_file,
+                env=env,
+                start_new_session=True,
+            )
+
+        deadline = time.monotonic() + startup_timeout
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                return rpc(udid, "ping", timeout=2.0)
+            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                time.sleep(0.08)
+
+        if proc.poll() is None:
+            proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+        raise RuntimeError(f"Daemon failed to become ready for {udid}. Inspect {log_path}")
