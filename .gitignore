@@ -13,3 +13,5 @@ build/
 *.zip
 .env
 config.local.json
+!README.md
+!README.*.md

@@ -1,0 +1,36 @@
+# ios-device-pilot
+
+**面向真实 iOS 设备的极速、低功耗、不卡死通用自动化引擎（原生 MCP Server + 跨 Agent Skill）。**
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+`ios-device-pilot` 专为 AI Agent 自动化操作 iOS 真机与双向数据传输打造：一次安装，即可在任意 iOS 项目与任意支持 MCP 的客户端（Codex、Claude Code、Antigravity、Cursor 等）中开箱即用。
+
+---
+
+## 核心特性
+
+- **零运行期画质切换**：仅在创建 WDA 会话时写入一次平衡参数（`fps=12, quality=50, scaling=60, waitForIdleTimeout=0`）；纯坐标点击和切换应用**不连 MJPEG、0 次 settings 读写**。
+- **持久 MJPEG 环形最新帧（热态 < 15ms）**：按需懒建连，后台线程持续丢弃旧帧只留内存最新 1 帧 raw JPEG，彻底消除短连接重连与旧帧积压。
+- **三档动态功耗状态机（真机长跑不发烫）**：
+  - `ACTIVE`：仅在取帧/定位期间维持单条 12 FPS MJPEG 连接。
+  - `COOLDOWN`（空闲 > 3 秒自动触发）：**立即断开 MJPEG TCP 连接**，WDA 底层瞬间停止 GPU 编码推流（0 次 HTTP settings 读写）。
+  - `DEEP_IDLE`（空闲 > 10 分钟自动触发）：自动卸载本机 VLM 释放宿主机 RAM/GPU；探活降频至 30 秒 1 次轻量 `GET /status`。
+- **Skydive 式连续执行 + 安全闸门**：
+  - `batch_actions` 一次热态连发多步，纯坐标点击链自动合并为单次 W3C `/actions` 请求。
+  - `continuous_scroll` 本地紧凑连续滚动 + `< 5 ms` 内存帧差判底（0 Token）。
+  - 遇到系统授权弹窗、删除/付费高危确认或非预期前台切换自动刹停并返回现场 OCR 上下文。
+- **三级极速定位漏斗**：`L0` 特征校验缓存 → `L1` 本机 Apple Vision OCR（`Fast` 优先直吃 raw JPEG）→ `L2` 本机热常驻 VLM（开启 KV 缓存）→ `L3` 可选远程视觉模型。
+- **内置通用双向数据传输**：装包、列应用、推/拉/列/删任意 App 沙盒文件、启停进程、采样 `syslog`，常规项目零适配代码开箱即用。
+
+---
+
+## 1 分钟快速安装
+
+```zsh
+uv tool install git+https://github.com/JmoVxia/ios-device-pilot.git
+ios-pilot init
+ios-pilot doctor
+```
+
+详细文档、实测基准、MCP 8 工具说明与配置项请参考英文主文档 [README.md](README.md)。
