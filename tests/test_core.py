@@ -452,6 +452,412 @@ class CoreTests(unittest.TestCase):
         self.assertIsNotNone(d3)
         self.assertEqual(d3.code, "DEVELOPER_MODE_OFF")
 
+    def test_vlm_startup_failure_no_deadlock_and_shared_refcount(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td) / "model"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            fake_bin = model_dir / "llama-server"
+            fake_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            (model_dir / "TestVLM.gguf").write_bytes(b"gguf")
+            (model_dir / "mmproj-test.gguf").write_bytes(b"mmproj")
+
+            # Part A: Failed llama-server startup must raise cleanly and NEVER deadlock on self._lock!
+            mgr = ModelManager({"strong_vision_model": "TestVLM", "auto_enable_local_vlm": True})
+            outcome: dict[str, object] = {}
+
+            def _run() -> None:
+                try:
+                    with mock.patch("ios_pilot.vision.find_asset_dir", return_value=model_dir), \
+                         mock.patch("ios_pilot.vision.cache_subdir", return_value=model_dir), \
+                         mock.patch("ios_pilot.vision._host_memory_gb", return_value=16.0):
+                        mgr._resolve_server("TestVLM")
+                except Exception as exc:
+                    outcome["exc"] = exc
+
+            th = threading.Thread(target=_run, daemon=True)
+            th.start()
+            th.join(timeout=4.0)
+            self.assertFalse(th.is_alive(), "ModelManager._resolve_server deadlocked on startup failure!")
+            self.assertIsInstance(outcome.get("exc"), RuntimeError)
+            self.assertFalse(mgr.local_running)
+
+            # Part B: Two ModelManagers sharing one live server must ref-count cleanly without killing peer.
+            class _HealthHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"ok"}')
+
+            hsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+            hport = hsrv.server_address[1]
+            hth = threading.Thread(target=hsrv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            hth.start()
+            try:
+                shared_meta = model_dir / "shared_server.json"
+                # Seed a healthy shared server owned by a dummy live PID (use current PID, mock terminate_pid).
+                import os as _os
+                shared_meta.write_text(
+                    json.dumps({"model": "TestVLM", "port": hport, "pid": _os.getpid(), "clients": {}}),
+                    encoding="utf-8",
+                )
+                mgr_a = ModelManager({"strong_vision_model": "TestVLM", "auto_enable_local_vlm": True})
+                mgr_b = ModelManager({"strong_vision_model": "TestVLM", "auto_enable_local_vlm": True})
+                with mock.patch("ios_pilot.vision.find_asset_dir", return_value=model_dir), \
+                     mock.patch("ios_pilot.vision.cache_subdir", return_value=model_dir), \
+                     mock.patch("ios_pilot.vision._host_memory_gb", return_value=16.0), \
+                     mock.patch.object(ModelManager, "_terminate_pid", return_value=True) as mock_kill:
+                    self.assertEqual(mgr_a._resolve_server("TestVLM")[1], hport)
+                    self.assertEqual(mgr_b._resolve_server("TestVLM")[1], hport)
+                    self.assertTrue(mgr_a.local_running)
+                    self.assertTrue(mgr_b.local_running)
+
+                    # Closing A while B is still alive must NOT terminate the shared server or delete metadata!
+                    self.assertFalse(mgr_a.close())
+                    self.assertEqual(mock_kill.call_count, 0)
+                    self.assertTrue(shared_meta.is_file())
+                    self.assertTrue(mgr_b.local_running)
+
+                    # Closing the last live client (B) must clean metadata and terminate server once.
+                    self.assertTrue(mgr_b.close())
+                    self.assertEqual(mock_kill.call_count, 1)
+                    self.assertFalse(shared_meta.is_file())
+            finally:
+                hsrv.shutdown()
+                hsrv.server_close()
+
+    def test_tap_xy_no_blind_retry_on_500_only_404_405(self):
+        from ios_pilot.wda import WDAError
+
+        # Server returning HTTP 500 (e.g. locked screen Code=41) on /actions must NEVER trigger /wda/tap.
+        class _FaultWDA:
+            def __init__(self, actions_status: int):
+                self.actions_status = actions_status
+                self.paths: list[str] = []
+                outer = self
+
+                class H(http.server.BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, *args):
+                        pass
+
+                    def _reply(self, code: int, obj: dict):
+                        body = json.dumps(obj).encode("utf-8")
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_POST(self):
+                        ln = int(self.headers.get("Content-Length", "0"))
+                        _ = self.rfile.read(ln) if ln else b""
+                        outer.paths.append(self.path)
+                        if self.path.endswith("/actions"):
+                            self._reply(outer.actions_status, {"value": {"error": "unknown error", "message": "Code=41 locked"}})
+                        else:
+                            self._reply(200, {"value": {}})
+
+                self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+                self.port = self.srv.server_address[1]
+                threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+            def close(self):
+                self.srv.shutdown()
+                self.srv.server_close()
+
+        fault500 = _FaultWDA(500)
+        c500 = Client(fault500.port, session="sid-1")
+        try:
+            with self.assertRaises(WDAError):
+                c500.tap_xy(100, 200)
+            self.assertEqual(len([p for p in fault500.paths if p.endswith("/wda/tap")]), 0)
+        finally:
+            c500.close()
+            fault500.close()
+
+        fault404 = _FaultWDA(404)
+        c404 = Client(fault404.port, session="sid-2")
+        try:
+            c404.tap_xy(100, 200)
+            self.assertEqual(len([p for p in fault404.paths if p.endswith("/wda/tap")]), 1)
+        finally:
+            c404.close()
+            fault404.close()
+
+    def test_cli_init_runner_branching_and_usb_wifi_dedup(self):
+        import argparse
+        import tempfile
+        from unittest import mock
+        from ios_pilot import cli, mcp_server
+
+        dup_devices = [
+            {"udid": "00008110-AAAA1111", "connection_type": "USB", "device_id": 1},
+            {"udid": "00008110-AAAA1111", "connection_type": "Network", "device_id": 2},
+        ]
+
+        async def _fake_list():
+            return dup_devices
+
+        async def _fake_runners(_udid: str):
+            return ["com.auto.WebDriverAgentRunner.xctrunner"]
+
+        saved_calls: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            fake_cfg = Path(td) / "config.json"
+
+            def _fake_save(updates: dict):
+                saved_calls.append(dict(updates))
+                return fake_cfg
+
+            with mock.patch("ios_pilot.cli.list_usb_devices", side_effect=_fake_list), \
+                 mock.patch("ios_pilot.cli.discover_wda_runners", side_effect=_fake_runners), \
+                 mock.patch("ios_pilot.cli.save_config", side_effect=_fake_save), \
+                 mock.patch("ios_pilot.cli._emit"):
+                # Case 1: explicit --runner without --connection MUST NOT be overwritten!
+                ns1 = argparse.Namespace(udid=None, runner="com.explicit.WDA", connection=None, no_skill=True)
+                cli.cmd_init(ns1)
+                self.assertEqual(saved_calls[-1]["wda_bundle_id"], "com.explicit.WDA")
+                self.assertEqual(saved_calls[-1]["default_udid"], "00008110-AAAA1111")
+
+                # Case 2: --connection usb without --runner MUST still auto-discover WDA!
+                ns2 = argparse.Namespace(udid=None, runner=None, connection="usb", no_skill=True)
+                cli.cmd_init(ns2)
+                self.assertEqual(saved_calls[-1]["connection"], "usb")
+                self.assertEqual(saved_calls[-1]["wda_bundle_id"], "com.auto.WebDriverAgentRunner.xctrunner")
+
+            # Case 3: MCP _resolve_udid deduplicates USB+Wi-Fi entries for a single physical phone.
+            with mock.patch("ios_pilot.mcp_server.list_usb_devices", side_effect=_fake_list), \
+                 mock.patch("ios_pilot.mcp_server.load_config", return_value={}):
+                self.assertEqual(mcp_server._resolve_udid({}), "00008110-AAAA1111")
+
+    def test_safety_guard_and_diagnostics_precision(self):
+        from ios_pilot.diagnostics import classify_error
+
+        # Normal UI words containing "allow" / "允许" must NEVER false-trigger permission guard.
+        self.assertIsNone(check_guard(ocr_texts=["Halloween Sale", "Allowed Devices", "Allowance", "允许后台刷新"]))
+        # Standalone paired alert buttons MUST trigger permission guard.
+        hit_cn = check_guard(ocr_texts=["权限提醒", "允许", "不允许"])
+        self.assertIsNotNone(hit_cn)
+        self.assertEqual(hit_cn.category, "permission_prompt")
+        hit_en = check_guard(ocr_texts=["Access", "Allow", "Don't Allow"])
+        self.assertIsNotNone(hit_en)
+        self.assertEqual(hit_en.category, "permission_prompt")
+
+        # Diagnostics must not misclassify unrelated "pair" or "usb" errors.
+        self.assertIsNone(classify_error("TimeoutError: remotepairing tunnel handshake timed out"))
+        self.assertIsNone(classify_error("RuntimeError: allocate_port_pair failed"))
+        self.assertIsNone(classify_error("ValueError: invalid usb_mode argument"))
+        self.assertEqual(classify_error("InvalidHostID: device not paired").code, "DEVICE_UNTRUSTED")
+        self.assertEqual(classify_error("UsbmuxError: broken pipe").code, "USB_OR_TRANSPORT_DISCONNECTED")
+
+    def test_flow_l2_fallback_roi_single_ocr_and_macro_batch_recording(self):
+        from unittest import mock
+        from ios_pilot.macros import verify_patch_anchor
+
+        srv = FakeWDAServer()
+        mjpeg = FakeMJPEGServer()
+        client = Client(srv.port, settings=DEFAULT_WDA_SETTINGS)
+        stream = ScreenStream(mjpeg.port)
+        try:
+            client.connect()
+            models = ModelManager({"fast_vision_model": "apple-vision", "strong_vision_model": "TestVLM"})
+            loc = Locator("l2-ut", ["en-US"], models, cold=True)
+            engine = FlowEngine(
+                udid="TEST-UDID-L2",
+                client=client,
+                screen=stream,
+                locator=loc,
+                window_size={"width": 393, "height": 852},
+                record_macro=True,
+                guard_enabled=False,
+            )
+
+            # 1) Ordinary tap (no visual=True) when OCR misses & local VLM is ready MUST fall back to L2!
+            with mock.patch.object(models, "is_available", return_value=True), \
+                 mock.patch.object(loc, "ocr_lines", return_value=[]), \
+                 mock.patch.object(loc, "ask_vlm", return_value=(0.42, 0.58)) as mock_vlm:
+                pt, via, _ = engine.locate(0, "tap", "HiddenIcon", {}, timeout=0.05)
+                self.assertEqual(via, "vlm_local")
+                self.assertEqual(pt, (0.42, 0.58))
+                self.assertEqual(mock_vlm.call_count, 1)
+
+            # 2) ROI search runs ROI OCR once (not twice!) per pass.
+            roi_calls = []
+
+            def _fake_ocr(_frame, *, accurate=False, roi=None):
+                roi_calls.append((accurate, roi))
+                if roi == "top_bar":
+                    return [("Save", 0.9, 0.08, 0.1, 0.03)]
+                return []
+
+            with mock.patch.object(loc, "ocr_lines", side_effect=_fake_ocr):
+                pt2, via2, _ = engine.locate(1, "tap", "Save", {"roi": "top_bar"}, timeout=0.2)
+                self.assertEqual(via2, "ocr_roi")
+                self.assertEqual(len([r for _, r in roi_calls if r == "top_bar"]), 1)
+
+            # 3) Macro recording must expand W3C batch steps & preserve deep_link bundle_id.
+            engine.run_steps(
+                [
+                    {"batch": [{"tap_xy": [0.2, 0.3]}, {"tap_xy": [0.8, 0.7]}]},
+                    {"deep_link": "myapp://detail", "bundle_id": "com.example.app"},
+                ]
+            )
+            acts = [s["action"] for s in engine.recorded_steps]
+            self.assertEqual(acts, ["tap_xy", "tap_xy", "deep_link"])
+            self.assertEqual(engine.recorded_steps[-1].get("bundle_id"), "com.example.app")
+
+            # 4) Corrupted macro patch anchor must return (False, 999.0), never crash.
+            f = stream.fresh(max_age_ms=500.0)
+            ok, dist = verify_patch_anchor(f, {"size": list(f.size), "point": [0.5, 0.5], "region": "!!!bad!!!"})
+            self.assertFalse(ok)
+            self.assertEqual(dist, 999.0)
+        finally:
+            client.close()
+            stream.disconnect()
+            srv.close()
+            mjpeg.close()
+
+    def test_daemon_transfer_activity_housekeeping_idempotent_sleep_and_leases(self):
+        import asyncio
+        import tempfile
+        from unittest import mock
+        from ios_pilot.config import CACHE_DIR, allocate_port_pair, release_port_pair
+        from ios_pilot.daemon import DeviceDaemon
+        from ios_pilot.transfer import pull_sandbox_path
+
+        # 1) Port lease ownership check: another live PID's lease must not be deleted by release_port_pair.
+        udid = "TEST-LEASE-OWN-01"
+        allocate_port_pair(udid, preferred_wda=18250, preferred_mjpeg=19250)
+        leases_path = CACHE_DIR / "port_leases.json"
+        try:
+            data = json.loads(leases_path.read_text(encoding="utf-8"))
+            data[udid]["pid"] = 1  # launchd PID 1 is always alive and != current PID
+            leases_path.write_text(json.dumps(data), encoding="utf-8")
+            release_port_pair(udid)
+            after = json.loads(leases_path.read_text(encoding="utf-8"))
+            self.assertIn(udid, after)
+        finally:
+            release_port_pair(udid, force=True)
+
+        # 2) MCP power_sleep(shutdown=True) on stopped daemon must be idempotent (not isError).
+        with mock.patch("ios_pilot.mcp_server._resolve_udid", return_value="STOPPED-DEV-0001"), \
+             mock.patch("ios_pilot.mcp_server.rpc", side_effect=FileNotFoundError("no sock")):
+            resp = handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {"name": "power_sleep", "arguments": {"shutdown": True}},
+                }
+            )
+            self.assertFalse(resp["result"]["isError"])
+            body = json.loads(resp["result"]["content"][0]["text"])
+            self.assertTrue(body["already_stopped"])
+
+        # 3) Daemon transfer refreshes last_activity & housekeeping lock yields to user commands.
+        async def _check_daemon():
+            d = DeviceDaemon("TEST-DAEMON-0001")
+            d.last_activity = 0.0
+
+            async def _fake_transfer(_u, _t, _p, sandbox_pool=None):
+                self.assertEqual(d._active_transfers, 1)
+                return {"ok": True}
+
+            with mock.patch("ios_pilot.daemon.perform_transfer", side_effect=_fake_transfer):
+                res = await d.dispatch({"op": "transfer", "params": {"action": "list"}})
+                self.assertTrue(res["ok"])
+                self.assertEqual(d._active_transfers, 0)
+                self.assertGreater(d.last_activity, 0.0)
+
+            # Housekeeping holding busy briefly must NOT cause user command to fail with busy error.
+            d._housekeeping = True
+            await d.busy.acquire()
+
+            async def _release_soon():
+                await asyncio.sleep(0.05)
+                d._housekeeping = False
+                d.busy.release()
+
+            rel_task = asyncio.create_task(_release_soon())
+            res2 = await d.dispatch({"op": "list_macros"})
+            await rel_task
+            self.assertIn("macros", res2)
+
+            # Non-housekeeping busy must still reject concurrent user command immediately.
+            await d.busy.acquire()
+            try:
+                with self.assertRaises(RuntimeError):
+                    await d.dispatch({"op": "list_macros"})
+            finally:
+                d.busy.release()
+
+            # 4) In-place incremental dir pull cleans up .tmp file on exception.
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "out"
+                dst.mkdir()
+
+                class _BrokenHouse:
+                    async def stat(self, p: str):
+                        if p == "/Documents":
+                            return {"st_ifmt": "S_IFDIR", "st_size": 0, "st_mtime": 0}
+                        return {"st_ifmt": "S_IFREG", "st_size": 100, "st_mtime": 1.0}
+
+                    async def listdir(self, _p: str):
+                        return ["bad.bin"]
+
+                    async def pull(self, _remote: str, local_path: str, progress_bar: bool = False):
+                        Path(local_path).write_bytes(b"partial")
+                        raise OSError("cable unplugged")
+
+                with self.assertRaises(OSError):
+                    await pull_sandbox_path(_BrokenHouse(), "/Documents", dst, incremental=True)
+                self.assertEqual(list(dst.iterdir()), [])
+
+            # 5) DebugBridgeClient.ensure_forwarded cleans up forwarder & task on failure/timeout.
+            from ios_pilot.app_bridge import DebugBridgeClient
+
+            stopped = []
+            cancelled = []
+
+            class _StuckForwarder:
+                def __init__(self, udid, remote_port, local_port, ready_event, usbmux_connection_type="USB"):
+                    self._ready = ready_event
+
+                async def start(self, _host: str):
+                    try:
+                        await asyncio.sleep(60.0)
+                    except asyncio.CancelledError:
+                        cancelled.append(True)
+                        raise
+
+                def stop(self):
+                    stopped.append(True)
+
+            client = DebugBridgeClient("TEST-BRIDGE-01", device_port=9200)
+            orig_wait = asyncio.wait
+
+            async def _fast_wait(fs, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+                return await orig_wait(fs, timeout=0.05, return_when=return_when)
+
+            with mock.patch("pymobiledevice3.tcp_forwarder.UsbmuxTcpForwarder", _StuckForwarder), \
+                 mock.patch("ios_pilot.app_bridge.asyncio.wait", side_effect=_fast_wait):
+                with self.assertRaises(RuntimeError):
+                    await client.ensure_forwarded()
+            self.assertEqual(len(stopped), 1)
+            self.assertEqual(len(cancelled), 1)
+            self.assertIsNone(client._task)
+            self.assertIsNone(client.local_port)
+
+        asyncio.run(_check_daemon())
+
 
 if __name__ == "__main__":
     unittest.main()

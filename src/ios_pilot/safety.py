@@ -9,26 +9,36 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable
 
-PERMISSION_KEYWORDS: tuple[str, ...] = (
-    "允许",
-    "不允许",
+# High-confidence multi-word/system phrases safe for substring matching anywhere on screen.
+PERMISSION_STRONG_PHRASES: tuple[str, ...] = (
     "使用app时允许",
     "仅使用期间允许",
     "允许一次",
     "要求app不跟踪",
     "想要访问",
     "想要向您发送通知",
+    "想要使用蓝牙",
+    "想要查找并连接",
     "信任此电脑",
-    "allow",
-    "don't allow",
-    "dont allow",
     "allow while using app",
     "allow once",
     "ask app not to track",
     "would like to access",
     "would like to send you notifications",
+    "would like to use bluetooth",
+    "would like to find and connect",
     "trust this computer",
 )
+
+# Short standalone alert button labels must match as exact lines AND appear in an allow/deny pair
+# so ordinary words like "Allowed", "Halloween", or Settings labels ("允许后台刷新") never false-positive.
+PERMISSION_BUTTON_PAIRS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (frozenset({"允许", "好"}), frozenset({"不允许", "拒绝"})),
+    (frozenset({"allow", "ok"}), frozenset({"don'tallow", "dontallow", "disallow"})),
+)
+
+# Keep exported alias for backward compatibility.
+PERMISSION_KEYWORDS: tuple[str, ...] = PERMISSION_STRONG_PHRASES
 
 DESTRUCTIVE_KEYWORDS: tuple[str, ...] = (
     "确认删除",
@@ -86,15 +96,26 @@ def check_guard(
             )
 
     joined = [_normalize(t) for t in ocr_texts if t]
+    exact_lines = set(joined)
     if not allow_system_prompts:
         for line in joined:
-            for kw in PERMISSION_KEYWORDS:
+            for kw in PERMISSION_STRONG_PHRASES:
                 if _normalize(kw) in line:
                     return GuardHit(
                         reason=f"Detected system permission/trust prompt containing '{kw}'",
                         category="permission_prompt",
                         matched=kw,
                     )
+        for allow_set, deny_set in PERMISSION_BUTTON_PAIRS:
+            allow_hit = exact_lines & allow_set
+            deny_hit = exact_lines & deny_set
+            if allow_hit and deny_hit:
+                matched = f"{sorted(allow_hit)[0]}/{sorted(deny_hit)[0]}"
+                return GuardHit(
+                    reason=f"Detected permission alert button pair ({matched})",
+                    category="permission_prompt",
+                    matched=matched,
+                )
 
     if not allow_destructive:
         for line in joined:

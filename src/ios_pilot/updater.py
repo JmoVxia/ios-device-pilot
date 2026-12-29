@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -91,8 +92,9 @@ def _read_cached_check() -> dict[str, Any] | None:
 
 def _write_cached_check(payload: dict[str, Any]) -> None:
     path = _cache_file()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        tmp = Path(fh.name)
     tmp.replace(path)
 
 

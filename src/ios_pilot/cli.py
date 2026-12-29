@@ -23,7 +23,7 @@ from ios_pilot.config import (
     save_config,
     validate_udid,
 )
-from ios_pilot.transfer import discover_wda_runners, list_usb_devices
+from ios_pilot.transfer import discover_wda_runners, list_usb_devices, unique_udids
 
 
 def _emit(data: Any) -> None:
@@ -76,17 +76,18 @@ def mcp_snippet() -> dict[str, Any]:
 def cmd_init(args: argparse.Namespace) -> int:
     updates: dict[str, Any] = {}
     devices = asyncio.run(list_usb_devices())
+    udids = unique_udids(devices)
     udid = args.udid
-    if not udid and len(devices) == 1:
-        udid = devices[0]["udid"]
+    if not udid and len(udids) == 1:
+        udid = udids[0]
     if udid:
         updates["default_udid"] = validate_udid(udid)
-    if args.runner:
-        updates["wda_bundle_id"] = args.runner
     if getattr(args, "connection", None):
         updates["connection"] = args.connection
+    if args.runner:
+        updates["wda_bundle_id"] = args.runner
     else:
-        probe_udids = [udid] if udid else [d["udid"] for d in devices]
+        probe_udids = [udid] if udid else udids
         discovered: list[str] = []
         for dev_udid in probe_udids:
             try:
@@ -152,11 +153,11 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         devices = asyncio.run(list_usb_devices())
         checks["usb_devices"] = devices
         wda_map = {}
-        for d in devices:
+        for dev_udid in unique_udids(devices):
             try:
-                wda_map[d["udid"]] = asyncio.run(discover_wda_runners(d["udid"]))
+                wda_map[dev_udid] = asyncio.run(discover_wda_runners(dev_udid))
             except Exception as exc:
-                wda_map[d["udid"]] = f"error: {exc}"
+                wda_map[dev_udid] = f"error: {exc}"
         checks["discovered_wda_runners"] = wda_map
     except Exception as exc:
         checks["usb_devices_error"] = str(exc)
@@ -178,9 +179,9 @@ def _pick_udid(udid_arg: str | None) -> str:
     cfg_udid = load_config().get("default_udid")
     if cfg_udid:
         return validate_udid(cfg_udid)
-    devices = asyncio.run(list_usb_devices())
-    if len(devices) == 1:
-        return validate_udid(devices[0]["udid"])
+    udids = unique_udids(asyncio.run(list_usb_devices()))
+    if len(udids) == 1:
+        return validate_udid(udids[0])
     raise ValueError("Pass --udid or run `ios-pilot init` to configure default_udid.")
 
 
@@ -222,9 +223,10 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status", help="Inspect daemon, thermal power state, and WDA metrics")
     p_status.add_argument("--udid", default=argparse.SUPPRESS)
 
-    p_sleep = sub.add_parser("sleep", help="Immediately disconnect MJPEG to cool down device")
+    p_sleep = sub.add_parser("sleep", help="Immediately disconnect MJPEG to cool down device, unload VLM, or shut down daemon")
     p_sleep.add_argument("--udid", default=argparse.SUPPRESS)
     p_sleep.add_argument("--deep", action="store_true", help="Also unload local VLM server")
+    p_sleep.add_argument("--shutdown", action="store_true", help="Cleanly terminate daemon, WDA session, and release port leases")
 
     p_obs = sub.add_parser("observe", help="Fast screen inspection from RAM ring buffer or pruned accessibility tree")
     p_obs.add_argument("--udid", default=argparse.SUPPRESS)
@@ -445,7 +447,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "sleep":
-        _emit(rpc(udid, "power_sleep", timeout=5.0, deep=args.deep))
+        try:
+            res = rpc(udid, "power_sleep", timeout=5.0, deep=args.deep, shutdown=args.shutdown)
+        except (FileNotFoundError, ConnectionRefusedError):
+            _emit({"udid": udid, "already_stopped": True, "shutting_down": False, "power_state": "STOPPED"})
+            return 0
+        _emit(res)
+        if args.shutdown:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                try:
+                    with device_lock(udid, "daemon"):
+                        return 0
+                except RuntimeError:
+                    time.sleep(0.08)
+            raise RuntimeError("Daemon did not exit cleanly within 10s")
         return 0
 
     if args.cmd == "transfer":

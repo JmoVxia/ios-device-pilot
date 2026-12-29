@@ -56,7 +56,7 @@ _RULES: tuple[tuple[tuple[str, ...], Diagnostic], ...] = (
         ),
     ),
     (
-        ("not trusted", "pair", "invalidhostid", "user denied pairing"),
+        ("not trusted", "not paired", "pairing record", "pair record", "invalidhostid", "user denied pairing", "pairingdialog"),
         Diagnostic(
             code="DEVICE_UNTRUSTED",
             retryable=False,
@@ -65,7 +65,7 @@ _RULES: tuple[tuple[tuple[str, ...], Diagnostic], ...] = (
         ),
     ),
     (
-        ("no such device", "device not found", "muxerror", "broken pipe", "connection refused", "usb"),
+        ("no such device", "device not found", "muxerror", "usbmux", "broken pipe", "connection refused", "usb disconnect", "device disconnected"),
         Diagnostic(
             code="USB_OR_TRANSPORT_DISCONNECTED",
             retryable=True,

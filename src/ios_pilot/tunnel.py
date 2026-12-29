@@ -21,6 +21,7 @@ class TunnelManager:
         self.udid = udid
         self.connection_pref = connection_pref
         self._tunnel: Any = None
+        self._lock = asyncio.Lock()
         self.generations = 0
         self.last_connect_ms: float | None = None
         self.active_transport = "USB"
@@ -31,12 +32,17 @@ class TunnelManager:
         return bool(shutil.which("ios") or shutil.which("go-ios"))
 
     async def provider(self):
-        if self._tunnel is not None and getattr(self._tunnel, "rsd", None) is not None:
-            return self._tunnel.rsd
-        return await self.reconnect()
+        async with self._lock:
+            if self._tunnel is not None and getattr(self._tunnel, "rsd", None) is not None:
+                return self._tunnel.rsd
+            return await self._reconnect_unlocked()
 
     async def reconnect(self, connection_pref: str | None = None):
-        await self.close()
+        async with self._lock:
+            return await self._reconnect_unlocked(connection_pref=connection_pref)
+
+    async def _reconnect_unlocked(self, connection_pref: str | None = None):
+        await self._close_unlocked()
         from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
         from ios_pilot.transfer import resolve_connection_type
 
@@ -66,9 +72,13 @@ class TunnelManager:
         self.last_connect_ms = round((time.monotonic() - start) * 1000, 2)
         return self._tunnel.rsd
 
-    async def close(self):
+    async def _close_unlocked(self):
         if self._tunnel is not None:
             tunnel = self._tunnel
             self._tunnel = None
             with contextlib.suppress(Exception):
                 await tunnel.aclose()
+
+    async def close(self):
+        async with self._lock:
+            await self._close_unlocked()

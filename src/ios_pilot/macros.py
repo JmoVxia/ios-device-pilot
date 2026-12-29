@@ -29,7 +29,11 @@ def _encode_gray(img: Image.Image) -> str:
 
 
 def _patch_distance(img: Image.Image, raw_b64: str) -> float:
-    return thumb_delta(img, Image.frombytes("L", img.size, base64.b64decode(raw_b64, validate=True)))
+    raw = base64.b64decode(raw_b64, validate=True)
+    expected = img.size[0] * img.size[1]
+    if len(raw) != expected:
+        raise ValueError(f"Patch byte length {len(raw)} != expected {expected}")
+    return thumb_delta(img, Image.frombytes("L", img.size, raw))
 
 
 def validate_macro_name(name: str) -> str:
@@ -91,10 +95,17 @@ def save_macro(name: str, payload: dict[str, Any]) -> Path:
 
 def delete_macro(name: str) -> bool:
     path = macro_path(name)
-    if path.is_file():
-        path.unlink()
-        return True
-    return False
+    lock_file = path.with_suffix(".lock")
+    if not path.is_file():
+        return False
+    with lock_file.open("a") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            removed = path.is_file()
+            path.unlink(missing_ok=True)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    return removed
 
 
 def build_patch_anchor(frame: Frame, point: tuple[float, float]) -> dict[str, Any]:
@@ -111,5 +122,8 @@ def verify_patch_anchor(frame: Frame, anchor: dict[str, Any], *, max_delta: floa
     region_b64 = anchor.get("region")
     if not size or not pt or not region_b64 or list(frame.size) != list(size):
         return False, 999.0
-    dist = _patch_distance(crop_region(frame.image, float(pt[0]), float(pt[1])), region_b64)
+    try:
+        dist = _patch_distance(crop_region(frame.image, float(pt[0]), float(pt[1])), str(region_b64))
+    except (ValueError, TypeError, OSError):
+        return False, 999.0
     return dist <= max_delta, round(dist, 3)

@@ -227,9 +227,9 @@ class ScreenStream:
         begin = time.monotonic()
         self.connect()
         deadline = begin + timeout
-        min_seq = self._seq + 1 if require_new else 0
 
         with self._cond:
+            min_seq = self._seq + 1 if require_new else 0
             while True:
                 now = time.monotonic()
                 latest = self._latest
@@ -254,26 +254,41 @@ class ScreenStream:
         quiet_ms: float = 150.0,
         timeout: float = 3.0,
     ) -> tuple[Frame, bool]:
-        """Event-driven wait: return immediately once screen changes and stays quiet for quiet_ms."""
+        """Event-driven wait: return immediately once screen changes and stays quiet for quiet_ms.
+
+        When baseline is omitted, waits a brief onset window (~0.35s) before concluding a static
+        screen is already settled so an animation that has not started its first frame yet is not
+        skipped prematurely.
+        """
         start = time.monotonic()
         deadline = start + timeout
         prev = baseline or self.fresh(max_age_ms=150.0)
-        changed = baseline is None
+        changed = False
+        onset_deadline = start + min(0.35, timeout * 0.35) if baseline is None else deadline
         quiet_since: float | None = None
 
         while time.monotonic() < deadline:
             time.sleep(0.035)
             cur = self.fresh(max_age_ms=120.0)
+            now = time.monotonic()
             diff = thumb_delta(prev.thumb, cur.thumb)
             if not changed:
                 if diff >= min_change:
                     changed = True
                     quiet_since = None
+                elif baseline is None and now >= onset_deadline:
+                    if diff <= quiet_delta:
+                        if quiet_since is None:
+                            quiet_since = now
+                        elif (now - quiet_since) * 1000.0 >= quiet_ms:
+                            return cur, False
+                    else:
+                        quiet_since = None
             else:
                 if diff <= quiet_delta:
                     if quiet_since is None:
-                        quiet_since = time.monotonic()
-                    elif (time.monotonic() - quiet_since) * 1000.0 >= quiet_ms:
+                        quiet_since = now
+                    elif (now - quiet_since) * 1000.0 >= quiet_ms:
                         return cur, True
                 else:
                     quiet_since = None

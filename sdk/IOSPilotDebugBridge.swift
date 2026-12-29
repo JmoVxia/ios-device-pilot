@@ -48,34 +48,115 @@ public final class IOSPilotDebugBridge {
         listener = nil
     }
 
+    private static let maxHeaderBytes = 64 * 1024
+    private static let maxRequestBodyBytes = 2 * 1024 * 1024
+    private static let maxPullFileBytes = 32 * 1024 * 1024
+    private static let headerDelimiter = Data("\r\n\r\n".utf8)
+
     private func handle(connection: NWConnection) {
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 512 * 1024) { [weak self] data, _, _, error in
-            guard let self, let data, error == nil, let raw = String(data: data, encoding: .utf8) else {
+        receiveHTTPRequest(connection: connection, buffer: Data())
+    }
+
+    /// Accumulates TCP chunks until HTTP headers (`\r\n\r\n`) and full `Content-Length` body arrive.
+    private func receiveHTTPRequest(connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else {
                 connection.cancel()
                 return
             }
-            Task {
-                let (status, payload) = await self.dispatch(rawHTTP: raw)
-                self.sendJSON(connection: connection, status: status, payload: payload)
+            if error != nil {
+                connection.cancel()
+                return
             }
+
+            var accumulated = buffer
+            if let chunk = data, !chunk.isEmpty {
+                accumulated.append(chunk)
+            }
+
+            if let headerRange = accumulated.range(of: Self.headerDelimiter) {
+                let headerEnd = headerRange.lowerBound
+                let bodyStart = headerRange.upperBound
+                if headerEnd > Self.maxHeaderBytes {
+                    self.sendJSON(connection: connection, status: 413, payload: ["error": "HTTP headers too large"])
+                    return
+                }
+
+                let headerData = accumulated.subdata(in: 0..<headerEnd)
+                guard let headerStr = String(data: headerData, encoding: .utf8) else {
+                    self.sendJSON(connection: connection, status: 400, payload: ["error": "Invalid UTF-8 headers"])
+                    return
+                }
+                let contentLength = Self.parseContentLength(headerStr)
+                if contentLength < 0 || contentLength > Self.maxRequestBodyBytes {
+                    self.sendJSON(
+                        connection: connection,
+                        status: 413,
+                        payload: ["error": "Request body exceeds \(Self.maxRequestBodyBytes) byte limit"]
+                    )
+                    return
+                }
+
+                let receivedBodyBytes = accumulated.count - bodyStart
+                if receivedBodyBytes < contentLength && !isComplete {
+                    self.receiveHTTPRequest(connection: connection, buffer: accumulated)
+                    return
+                }
+
+                let bodyEnd = min(accumulated.count, bodyStart + contentLength)
+                let bodyData = contentLength > 0 && bodyStart < bodyEnd
+                    ? accumulated.subdata(in: bodyStart..<bodyEnd)
+                    : Data()
+
+                Task {
+                    let (status, payload) = await self.dispatch(headerStr: headerStr, bodyData: bodyData)
+                    self.sendJSON(connection: connection, status: status, payload: payload)
+                }
+                return
+            }
+
+            if accumulated.count > Self.maxHeaderBytes {
+                self.sendJSON(connection: connection, status: 413, payload: ["error": "HTTP headers too large"])
+                return
+            }
+            if isComplete {
+                connection.cancel()
+                return
+            }
+            self.receiveHTTPRequest(connection: connection, buffer: accumulated)
         }
     }
 
-    private func dispatch(rawHTTP: String) async -> (Int, [String: Any]) {
-        let parts = rawHTTP.components(separatedBy: "\r\n\r\n")
-        let headerLines = (parts.first ?? "").components(separatedBy: "\r\n")
+    private static func parseContentLength(_ headerStr: String) -> Int {
+        for line in headerStr.components(separatedBy: "\r\n").dropFirst() {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            if parts.count == 2 && parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
+                return Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? -1
+            }
+        }
+        return 0
+    }
+
+    private func dispatch(headerStr: String, bodyData: Data) async -> (Int, [String: Any]) {
+        let headerLines = headerStr.components(separatedBy: "\r\n")
         let reqLine = (headerLines.first ?? "").split(separator: " ")
         guard reqLine.count >= 2 else { return (400, ["error": "Malformed HTTP request"]) }
         let method = String(reqLine[0])
         let path = String(reqLine[1])
-        let bodyStr = parts.count > 1 ? parts[1] : ""
-        let bodyJSON = (try? JSONSerialization.jsonObject(with: Data(bodyStr.utf8)) as? [String: Any]) ?? [:]
+        let bodyJSON: [String: Any]
+        if bodyData.isEmpty {
+            bodyJSON = [:]
+        } else if let parsed = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+            bodyJSON = parsed
+        } else {
+            return (400, ["error": "Malformed JSON body"])
+        }
 
         do {
             switch (method, path) {
             case ("GET", "/__qa/health"):
-                return (200, ["ok": true, "bridge": "ios-device-pilot", "version": "0.4.0"])
+                return (200, ["ok": true, "bridge": "ios-device-pilot", "version": "1.0.2"])
             case ("GET", "/__qa/state"):
                 let state = await onState?() ?? [:]
                 return (200, ["ok": true, "state": state])
@@ -118,6 +199,15 @@ public final class IOSPilotDebugBridge {
         guard targetURL.path.hasPrefix(containerURL.standardizedFileURL.path + "/") else {
             return (403, ["error": "Path escapes sandbox container"])
         }
+        let attrs = try FileManager.default.attributesOfItem(atPath: targetURL.path)
+        if let fileSize = (attrs[.size] as? NSNumber)?.intValue, fileSize > Self.maxPullFileBytes {
+            return (
+                413,
+                [
+                    "error": "File exceeds \(Self.maxPullFileBytes) byte in-app bridge limit (\(fileSize) bytes); use HouseArrest transfer_data(action='pull') for large media."
+                ]
+            )
+        }
         let raw = try Data(contentsOf: targetURL)
         let ext = targetURL.pathExtension.lowercased()
         let compressible: Set<String> = ["json", "log", "txt", "plist", "xml", "csv", "tsv", "html", "js", "css", "md"]
@@ -153,9 +243,22 @@ public final class IOSPilotDebugBridge {
         return dst
     }
 
+    private static func reasonPhrase(for status: Int) -> String {
+        switch status {
+        case 200: return "OK"
+        case 400: return "Bad Request"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 413: return "Payload Too Large"
+        case 500: return "Internal Server Error"
+        default: return "Status"
+        }
+    }
+
     private func sendJSON(connection: NWConnection, status: Int, payload: [String: Any]) {
         let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
-        let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        let reason = Self.reasonPhrase(for: status)
+        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var response = Data(header.utf8)
         response.append(body)
         connection.send(content: response, completion: .contentProcessed { _ in

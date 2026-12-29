@@ -40,7 +40,39 @@ def _encode_gray(img: Image.Image) -> str:
 
 
 def _gray_distance(img: Image.Image, raw_b64: str) -> float:
-    return thumb_delta(img, Image.frombytes("L", img.size, base64.b64decode(raw_b64, validate=True)))
+    try:
+        raw = base64.b64decode(raw_b64, validate=True)
+        expected = img.size[0] * img.size[1]
+        if len(raw) != expected:
+            return 999.0
+        return thumb_delta(img, Image.frombytes("L", img.size, raw))
+    except (ValueError, OSError):
+        return 999.0
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _probe_health(port: int, timeout: float = 0.8) -> bool:
+    if port <= 0:
+        return False
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", "/health")
+        return conn.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
 
 
 def _host_memory_gb() -> float:
@@ -80,9 +112,13 @@ class ModelManager:
         self.allow_remote = bool(self.cfg.get("allow_remote_vision", False))
         self.api_key_env = str(self.cfg.get("vision_api_key_env", "") or "")
         self.auto_local = bool(self.cfg.get("auto_enable_local_vlm", True))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
         self._port: int | None = None
+        self._shared_pid: int | None = None
+        self._active_model: str | None = None
+        self._attached_shared = False
+        self._client_id = f"{os.getpid()}-{id(self)}"
         self.last_used: float = 0.0
         self.calls = 0
         self.tokens = 0
@@ -90,7 +126,17 @@ class ModelManager:
 
     @property
     def local_running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            if self._attached_shared and self._port is not None:
+                if self._shared_pid is not None and _pid_alive(self._shared_pid):
+                    return True
+                self._attached_shared = False
+                self._port = None
+                self._shared_pid = None
+                self._active_model = None
+            return False
 
     def is_available(self, model: str | None = None) -> bool:
         """Return True if L2 local VLM or configured vision_url can serve visual grounding."""
@@ -105,11 +151,8 @@ class ModelManager:
             return False
         return _find_local_llama_assets(target) is not None
 
-    def close(self) -> bool:
-        with self._lock:
-            proc = self._proc
-            self._proc = None
-            self._port = None
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen | None) -> bool:
         if proc is None:
             return False
         if proc.poll() is None:
@@ -120,6 +163,93 @@ class ModelManager:
                 proc.kill()
                 proc.wait(timeout=3)
         return True
+
+    @staticmethod
+    def _terminate_pid(pid: int | None) -> bool:
+        if pid is None or pid <= 0 or not _pid_alive(pid):
+            return False
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            return False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.05)
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        return True
+
+    @staticmethod
+    def _write_shared_meta(path: Path, payload: dict[str, Any]) -> None:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+            tmp = Path(fh.name)
+        tmp.replace(path)
+
+    def close(self, *, force: bool = False) -> bool:
+        """Detach this daemon from the local VLM and terminate llama-server once no live daemons hold it."""
+        with self._lock:
+            proc = self._proc
+            shared_pid = self._shared_pid
+            was_attached = self._attached_shared or proc is not None
+            self._proc = None
+            self._port = None
+            self._shared_pid = None
+            self._active_model = None
+            self._attached_shared = False
+
+            if not was_attached:
+                return False
+
+            shared_lock = cache_subdir("model") / "vlm.lock"
+            shared_meta = cache_subdir("model") / "shared_server.json"
+            should_stop_server = True
+            target_pid = proc.pid if proc is not None else shared_pid
+
+            with shared_lock.open("a") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    if shared_meta.is_file():
+                        try:
+                            meta = json.loads(shared_meta.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            meta = {}
+                        if isinstance(meta, dict):
+                            raw_clients = meta.get("clients")
+                            live_clients: dict[str, int] = {}
+                            if isinstance(raw_clients, dict):
+                                for cid, cpid in raw_clients.items():
+                                    if cid == self._client_id:
+                                        continue
+                                    try:
+                                        pid_int = int(cpid)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if _pid_alive(pid_int):
+                                        live_clients[cid] = pid_int
+
+                            meta_pid = meta.get("pid")
+                            if live_clients and not force and (target_pid is None or meta_pid == target_pid):
+                                # Another live device daemon is still using this shared llama-server!
+                                meta["clients"] = live_clients
+                                self._write_shared_meta(shared_meta, meta)
+                                should_stop_server = False
+                            elif target_pid is None or meta_pid == target_pid or force:
+                                try:
+                                    shared_meta.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+        if not should_stop_server:
+            return False
+        if proc is not None:
+            return self._terminate_proc(proc)
+        return self._terminate_pid(target_pid)
 
     def unload_if_idle(self, idle_sec: float) -> bool:
         if not self.local_running:
@@ -155,11 +285,18 @@ class ModelManager:
         binary, weights, projector = assets
 
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None and self._port is not None:
+            if (
+                self._active_model == model
+                and self._port is not None
+                and (
+                    (self._proc is not None and self._proc.poll() is None)
+                    or (self._attached_shared and self._shared_pid is not None and _pid_alive(self._shared_pid))
+                )
+            ):
                 return "127.0.0.1", self._port, "/v1", False
 
             # Cross-process shared local VLM guard: multiple device daemons share ONE llama-server
-            # instance so parallel multi-device runs never duplicate multi-GB GPU weights or OOM!
+            # instance with ref-counted client leases so parallel runs never duplicate GPU weights or kill peers.
             shared_lock = cache_subdir("model") / "vlm.lock"
             shared_meta = cache_subdir("model") / "shared_server.json"
             with shared_lock.open("a") as lfh:
@@ -168,35 +305,41 @@ class ModelManager:
                     if shared_meta.is_file():
                         try:
                             meta = json.loads(shared_meta.read_text(encoding="utf-8"))
-                            if meta.get("model") == model and int(meta.get("port", 0)) > 0:
-                                conn = http.client.HTTPConnection("127.0.0.1", int(meta["port"]), timeout=1.0)
-                                try:
-                                    conn.request("GET", "/health")
-                                    if conn.getresponse().status == 200:
-                                        self._port = int(meta["port"])
-                                        return "127.0.0.1", self._port, "/v1", False
-                                except OSError:
-                                    pass
-                                finally:
-                                    conn.close()
+                            meta_port = int(meta.get("port", 0))
+                            meta_pid = int(meta.get("pid", 0))
+                            if meta.get("model") == model and meta_port > 0 and _pid_alive(meta_pid) and _probe_health(meta_port, timeout=1.0):
+                                clients = meta.get("clients") if isinstance(meta.get("clients"), dict) else {}
+                                live_clients = {
+                                    cid: int(cpid)
+                                    for cid, cpid in clients.items()
+                                    if isinstance(cpid, int) and _pid_alive(cpid)
+                                }
+                                live_clients[self._client_id] = os.getpid()
+                                meta["clients"] = live_clients
+                                self._write_shared_meta(shared_meta, meta)
+                                self._port = meta_port
+                                self._shared_pid = meta_pid
+                                self._active_model = model
+                                self._attached_shared = True
+                                return "127.0.0.1", self._port, "/v1", False
                         except (OSError, ValueError):
                             pass
 
                     with socket.socket() as sock:
                         sock.bind(("127.0.0.1", 0))
-                        self._port = sock.getsockname()[1]
+                        port = sock.getsockname()[1]
 
                     log_path = find_asset_dir("model") / "llama-runtime.log"
                     with log_path.open("ab") as log_file:
                         # Keep prompt KV cache enabled (no --cache-ram 0) for fast repeated vision calls.
-                        self._proc = subprocess.Popen(
+                        proc = subprocess.Popen(
                             [
                                 str(binary),
                                 "--offline",
                                 "--host",
                                 "127.0.0.1",
                                 "--port",
-                                str(self._port),
+                                str(port),
                                 "-m",
                                 str(weights),
                                 "--mmproj",
@@ -221,25 +364,32 @@ class ModelManager:
                         )
 
                     deadline = time.monotonic() + 45.0
-                    while self._proc.poll() is None and time.monotonic() < deadline:
-                        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=1.0)
-                        try:
-                            conn.request("GET", "/health")
-                            if conn.getresponse().status == 200:
-                                tmp = shared_meta.with_suffix(".tmp")
-                                tmp.write_text(
-                                    json.dumps({"model": model, "port": self._port, "pid": self._proc.pid}),
-                                    encoding="utf-8",
-                                )
-                                tmp.replace(shared_meta)
-                                return "127.0.0.1", self._port, "/v1", False
-                        except OSError:
-                            pass
-                        finally:
-                            conn.close()
+                    while proc.poll() is None and time.monotonic() < deadline:
+                        if _probe_health(port, timeout=1.0):
+                            self._proc = proc
+                            self._port = port
+                            self._shared_pid = proc.pid
+                            self._active_model = model
+                            self._attached_shared = True
+                            self._write_shared_meta(
+                                shared_meta,
+                                {
+                                    "model": model,
+                                    "port": port,
+                                    "pid": proc.pid,
+                                    "clients": {self._client_id: os.getpid()},
+                                },
+                            )
+                            return "127.0.0.1", port, "/v1", False
                         time.sleep(0.1)
 
-                    self.close()
+                    # Safe cleanup inside lock: terminate failed child directly (no re-entrant lock deadlock).
+                    self._terminate_proc(proc)
+                    self._proc = None
+                    self._port = None
+                    self._shared_pid = None
+                    self._active_model = None
+                    self._attached_shared = False
                     raise RuntimeError(f"Local llama-server failed to start. Check {log_path}")
                 finally:
                     fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
@@ -313,19 +463,34 @@ class ModelManager:
             headers["Authorization"] = "Bearer " + os.environ[self.api_key_env]
 
         conn_cls = http.client.HTTPSConnection if is_https else http.client.HTTPConnection
-        conn = conn_cls(host, port, timeout=60.0)
         start = time.monotonic()
         self.calls += 1
         self.last_used = start
-        try:
-            conn.request("POST", prefix + "/chat/completions", json.dumps(body).encode("utf-8"), headers)
-            resp = conn.getresponse()
-            raw = resp.read()
-            if resp.status != 200:
-                raise RuntimeError(f"Vision server HTTP {resp.status}: {raw[:240]!r}")
-            result = json.loads(raw)
-        finally:
-            conn.close()
+        payload_bytes = json.dumps(body).encode("utf-8")
+
+        result: dict[str, Any] | None = None
+        for attempt in range(2):
+            conn = conn_cls(host, port, timeout=60.0)
+            try:
+                conn.request("POST", prefix + "/chat/completions", payload_bytes, headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status != 200:
+                    raise RuntimeError(f"Vision server HTTP {resp.status}: {raw[:240]!r}")
+                result = json.loads(raw)
+                break
+            except (OSError, http.client.HTTPException):
+                if attempt == 0 and not self.endpoint and self._attached_shared:
+                    with self._lock:
+                        self._attached_shared = False
+                        self._port = None
+                        self._shared_pid = None
+                    host, port, prefix, is_https = self._resolve_server(model)
+                    continue
+                raise
+            finally:
+                conn.close()
+        assert result is not None
 
         usage = (result.get("usage") or {}).get("total_tokens")
         if isinstance(usage, int) and usage > 0:
@@ -466,6 +631,36 @@ class Locator:
             self._ocr_cache_fast = (small, lines)
         return lines
 
+    def search_text_with_lines(
+        self,
+        frame: Frame,
+        names: list[str],
+        *,
+        contains: bool = False,
+        allow_accurate_fallback: bool = True,
+        roi: Any = None,
+    ) -> tuple[tuple[float, float] | None, list[tuple[str, float, float, float, float]]]:
+        wanted = [normalized_text(v) for v in names]
+        if not all(wanted):
+            raise ValueError("Target OCR text must be non-empty")
+
+        last_lines: list[tuple[str, float, float, float, float]] = []
+        for accurate in (False, True) if allow_accurate_fallback else (False,):
+            lines = self.ocr_lines(frame, accurate=accurate, roi=roi)
+            last_lines = lines
+            hits = [
+                (x, y)
+                for text, x, y, _w, _h in lines
+                if any((t in normalized_text(text) if contains else t == normalized_text(text)) for t in wanted)
+            ]
+            if len(hits) == 1:
+                return hits[0], lines
+            if len(hits) > 1:
+                if contains:
+                    return hits[0], lines
+                raise ValueError(f"Ambiguous OCR match ({len(hits)} hits) for {names}; provide more context.")
+        return None, last_lines
+
     def search_text(
         self,
         frame: Frame,
@@ -475,24 +670,14 @@ class Locator:
         allow_accurate_fallback: bool = True,
         roi: Any = None,
     ) -> tuple[float, float] | None:
-        wanted = [normalized_text(v) for v in names]
-        if not all(wanted):
-            raise ValueError("Target OCR text must be non-empty")
-
-        for accurate in (False, True) if allow_accurate_fallback else (False,):
-            lines = self.ocr_lines(frame, accurate=accurate, roi=roi)
-            hits = [
-                (x, y)
-                for text, x, y, _w, _h in lines
-                if any((t in normalized_text(text) if contains else t == normalized_text(text)) for t in wanted)
-            ]
-            if len(hits) == 1:
-                return hits[0]
-            if len(hits) > 1:
-                if contains:
-                    return hits[0]
-                raise ValueError(f"Ambiguous OCR match ({len(hits)} hits) for {names}; provide more context.")
-        return None
+        point, _ = self.search_text_with_lines(
+            frame,
+            names,
+            contains=contains,
+            allow_accurate_fallback=allow_accurate_fallback,
+            roi=roi,
+        )
+        return point
 
     def cached_point(self, key: str, frame: Frame, *, global_key: str | None = None) -> tuple[tuple[float, float], str] | None:
         # L0a: exact step cache (full-screen + local patch)

@@ -214,6 +214,16 @@ async def list_usb_devices() -> list[dict[str, Any]]:
     return out
 
 
+def unique_udids(devices: list[dict[str, Any]]) -> list[str]:
+    """Deduplicate device entries by UDID while preserving USB-first order."""
+    seen: list[str] = []
+    for d in devices:
+        u = d.get("udid")
+        if u and u not in seen:
+            seen.append(u)
+    return seen
+
+
 async def resolve_connection_type(udid: str, preference: str = "auto") -> str:
     """Resolve effective transport for a UDID: USB preferred in 'auto', fallback to 'Network' (Wi-Fi)."""
     pref = (preference or "auto").strip().lower()
@@ -310,12 +320,15 @@ async def pull_sandbox_path(
                     skipped_count += 1
                     return
                 tmp_file = local.with_name(f".{local.name}.tmp")
-                await house.pull(remote, str(tmp_file), progress_bar=False)
-                size = tmp_file.stat().st_size
-                if size != r_size:
+                try:
+                    await house.pull(remote, str(tmp_file), progress_bar=False)
+                    size = tmp_file.stat().st_size
+                    if size != r_size:
+                        raise IOError(f"Pulled size mismatch for {remote}: {size} != {r_size}")
+                    tmp_file.replace(local)
+                except BaseException:
                     tmp_file.unlink(missing_ok=True)
-                    raise IOError(f"Pulled size mismatch for {remote}: {size} != {r_size}")
-                tmp_file.replace(local)
+                    raise
                 if sync_index is not None:
                     sync_index.record(remote, sha256=file_sha256(local), size=size, remote_mtime=r_mtime)
                 file_count += 1
@@ -543,7 +556,11 @@ async def perform_transfer(
                     if app_path.is_dir() and (app_path / "Info.plist").is_file():
                         with (app_path / "Info.plist").open("rb") as fh:
                             bundle = plistlib.load(fh)["CFBundleIdentifier"]
-                        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_path)], check=True)
+                        await asyncio.to_thread(
+                            subprocess.run,
+                            ["codesign", "--verify", "--deep", "--strict", str(app_path)],
+                            check=True,
+                        )
                     else:
                         bundle = params.get("bundle_id")
                     await proxy.install_from_local(app_path, developer=True)
@@ -589,6 +606,8 @@ async def perform_transfer(
                 names = []
             rows = []
             for name in names:
+                if name in ("", ".", ".."):
+                    continue
                 if search and search not in name:
                     continue
                 info = await house.stat(root.rstrip("/") + "/" + name)

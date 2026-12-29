@@ -259,7 +259,7 @@ def allocate_port_pair(
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
-def release_port_pair(udid: str) -> None:
+def release_port_pair(udid: str, *, force: bool = False) -> None:
     lock_path = CACHE_DIR / "ports.lock"
     leases_path = CACHE_DIR / "port_leases.json"
     if not leases_path.is_file():
@@ -269,10 +269,13 @@ def release_port_pair(udid: str) -> None:
         try:
             leases = json.loads(leases_path.read_text(encoding="utf-8"))
             if isinstance(leases, dict) and udid in leases:
-                del leases[udid]
-                tmp = leases_path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(leases, indent=2), encoding="utf-8")
-                tmp.replace(leases_path)
+                entry = leases[udid]
+                owner_pid = int(entry.get("pid", 0)) if isinstance(entry, dict) else 0
+                if force or owner_pid == os.getpid() or not _pid_alive(owner_pid):
+                    del leases[udid]
+                    tmp = leases_path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(leases, indent=2), encoding="utf-8")
+                    tmp.replace(leases_path)
         except (OSError, ValueError):
             pass
         finally:
@@ -280,11 +283,12 @@ def release_port_pair(udid: str) -> None:
 
 
 @contextlib.contextmanager
-def device_lock(udid: str, name: str = "use"):
+def device_lock(udid: str, name: str = "use", *, blocking: bool = False):
     path = device_dir(udid) / f"{name}.lock"
     with path.open("a") as fh:
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), flags)
         except BlockingIOError:
             raise RuntimeError(f"Device {udid} is busy ({name} lock held); refusing concurrent access.") from None
         try:
@@ -314,7 +318,7 @@ def rpc(udid: str, op: str, timeout: float = 20.0, **fields: Any) -> dict[str, A
 
 def ensure_daemon(udid: str, startup_timeout: float = 20.0) -> dict[str, Any]:
     udid = validate_udid(udid)
-    with device_lock(udid, "startup"):
+    with device_lock(udid, "startup", blocking=True):
         try:
             return rpc(udid, "ping", timeout=2.0)
         except (FileNotFoundError, ConnectionRefusedError, TimeoutError):

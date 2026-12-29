@@ -34,37 +34,47 @@ class DebugBridgeClient:
         self.local_port: int | None = None
         self._fwd: Any = None
         self._task: asyncio.Task | None = None
+        self._lock = asyncio.Lock()
 
     async def ensure_forwarded(self) -> int:
-        if self.local_port is not None and self._task is not None and not self._task.done():
-            return self.local_port
-        await self.close()
-        from pymobiledevice3.tcp_forwarder import UsbmuxTcpForwarder
+        async with self._lock:
+            if self.local_port is not None and self._task is not None and not self._task.done():
+                return self.local_port
+            await self._close_unlocked()
+            from pymobiledevice3.tcp_forwarder import UsbmuxTcpForwarder
 
-        local_port = _free_local_port()
-        ready = asyncio.Event()
-        fwd = UsbmuxTcpForwarder(
-            self.udid,
-            self.device_port,
-            local_port,
-            ready,
-            usbmux_connection_type=self.connection_type,
-        )
-        task = asyncio.create_task(fwd.start("127.0.0.1"))
-        waiter = asyncio.create_task(ready.wait())
-        try:
-            await asyncio.wait((task, waiter), timeout=4.0, return_when=asyncio.FIRST_COMPLETED)
-            if task.done():
-                task.result()
-            if not ready.is_set():
-                raise RuntimeError(f"Debug bridge forward {self.device_port}->{local_port} failed to start")
-        finally:
-            waiter.cancel()
+            local_port = _free_local_port()
+            ready = asyncio.Event()
+            fwd = UsbmuxTcpForwarder(
+                self.udid,
+                self.device_port,
+                local_port,
+                ready,
+                usbmux_connection_type=self.connection_type,
+            )
+            task = asyncio.create_task(fwd.start("127.0.0.1"))
+            waiter = asyncio.create_task(ready.wait())
+            try:
+                await asyncio.wait((task, waiter), timeout=4.0, return_when=asyncio.FIRST_COMPLETED)
+                if task.done():
+                    task.result()
+                if not ready.is_set():
+                    raise RuntimeError(f"Debug bridge forward {self.device_port}->{local_port} failed to start")
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    fwd.stop()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+            finally:
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
 
-        self._fwd = fwd
-        self._task = task
-        self.local_port = local_port
-        return local_port
+            self._fwd = fwd
+            self._task = task
+            self.local_port = local_port
+            return local_port
 
     async def call(
         self,
@@ -116,7 +126,7 @@ class DebugBridgeClient:
             "_bridge_ms": resp.get("_bridge_ms"),
         }
 
-    async def close(self) -> None:
+    async def _close_unlocked(self) -> None:
         if self._fwd is not None:
             with contextlib.suppress(Exception):
                 self._fwd.stop()
@@ -126,3 +136,7 @@ class DebugBridgeClient:
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
         self.local_port = None
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._close_unlocked()

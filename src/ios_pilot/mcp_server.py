@@ -18,7 +18,7 @@ from ios_pilot.config import ensure_daemon, load_config, rpc, validate_udid
 from ios_pilot.farm import run_fleet
 from ios_pilot.macros import delete_macro, list_macros
 from ios_pilot.simulator import simulator_action
-from ios_pilot.transfer import list_usb_devices
+from ios_pilot.transfer import list_usb_devices, unique_udids
 from ios_pilot.updater import get_update_notice
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -249,11 +249,11 @@ def _resolve_udid(args: dict[str, Any]) -> str:
     candidate = args.get("udid") or cfg.get("default_udid")
     if candidate:
         return validate_udid(candidate)
-    devices = asyncio.run(list_usb_devices())
-    if len(devices) == 1:
-        return validate_udid(devices[0]["udid"])
+    udids = unique_udids(asyncio.run(list_usb_devices()))
+    if len(udids) == 1:
+        return validate_udid(udids[0])
     raise ValueError(
-        f"Multiple or zero USB devices found ({len(devices)}). Pass 'udid' explicitly or run `ios-pilot init`."
+        f"Multiple or zero iOS devices found ({len(udids)}). Pass 'udid' explicitly or run `ios-pilot init`."
     )
 
 
@@ -282,8 +282,9 @@ def _pack_action_result(res: dict[str, Any]) -> list[dict[str, Any]]:
 def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
     if name == "device_status":
         devices = asyncio.run(list_usb_devices())
+        udids = unique_udids(devices)
         out: dict[str, Any] = {"usb_devices": devices}
-        udid = args.get("udid") or load_config().get("default_udid") or (devices[0]["udid"] if len(devices) == 1 else None)
+        udid = args.get("udid") or load_config().get("default_udid") or (udids[0] if len(udids) == 1 else None)
         if udid:
             try:
                 if args.get("auto_start"):
@@ -352,13 +353,16 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
     udid = _resolve_udid(args)
 
     if name == "power_sleep":
-        res = rpc(
-            udid,
-            "power_sleep",
-            timeout=5.0,
-            deep=bool(args.get("deep", False)),
-            shutdown=bool(args.get("shutdown", False)),
-        )
+        try:
+            res = rpc(
+                udid,
+                "power_sleep",
+                timeout=5.0,
+                deep=bool(args.get("deep", False)),
+                shutdown=bool(args.get("shutdown", False)),
+            )
+        except (FileNotFoundError, ConnectionRefusedError):
+            res = {"udid": udid, "already_stopped": True, "shutting_down": False, "power_state": "STOPPED"}
         return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
 
     if name == "transfer_data":

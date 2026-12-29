@@ -58,6 +58,8 @@ class DeviceDaemon:
         self.window_size: dict[str, int] | None = None
         self._hot_locator: Locator | None = None
         self.busy = asyncio.Lock()
+        self._housekeeping = False
+        self._active_transfers = 0
         self.stop_event = asyncio.Event()
         self.watchdog_task: asyncio.Task | None = None
 
@@ -388,6 +390,7 @@ class DeviceDaemon:
                         )
                     )
             except GuardPausedError as gp:
+                box = self._save_blackbox(kind="guard", error_text=gp.hit.reason, events=engine.events)
                 paused = {
                     "category": gp.hit.category,
                     "reason": gp.hit.reason,
@@ -395,6 +398,7 @@ class DeviceDaemon:
                     "step_index": gp.step_index,
                     "active_bundle": gp.active_bundle,
                     "ocr": gp.ocr_lines,
+                    "blackbox": box,
                 }
             except NeedsHostVisionError as nv:
                 payload = nv.frame.jpeg_for_model(max_short_side=720, quality=60)
@@ -475,6 +479,7 @@ class DeviceDaemon:
                 ok = True
                 save_macro(name, macro)
             except GuardPausedError as gp:
+                box = self._save_blackbox(kind="guard", error_text=gp.hit.reason, events=engine.events)
                 paused = {
                     "category": gp.hit.category,
                     "reason": gp.hit.reason,
@@ -482,6 +487,7 @@ class DeviceDaemon:
                     "step_index": gp.step_index,
                     "active_bundle": gp.active_bundle,
                     "ocr": gp.ocr_lines,
+                    "blackbox": box,
                 }
             except NeedsHostVisionError as nv:
                 payload = nv.frame.jpeg_for_model(max_short_side=720, quality=60)
@@ -610,42 +616,55 @@ class DeviceDaemon:
 
             # Tier 4: AUTO_EXIT — cleanly close WDA, release port leases, and exit daemon after long idle.
             exit_idle = float(self.cfg.get("daemon_idle_exit_sec", 1800.0))
-            if exit_idle > 0 and (now - self.last_activity) >= exit_idle:
+            if (
+                exit_idle > 0
+                and self._active_transfers == 0
+                and not self.busy.locked()
+                and (now - self.last_activity) >= exit_idle
+            ):
                 print(f"Auto-exiting idle daemon after {int(now - self.last_activity)}s of inactivity.", flush=True)
                 self.stop_event.set()
                 return
 
             # Idle-boundary WDA session refresh (clears iOS memory fragmentation without interrupting work).
-            if self.runner is not None and (
+            if self.runner is not None and self._active_transfers == 0 and (
                 self.actions_since_refresh >= refresh_actions
                 or (self.runner.session_created_at > 0 and (now - self.runner.session_created_at) >= refresh_sec)
             ):
                 if not self.busy.locked():
-                    async with self.busy:
-                        try:
-                            if self.screen is not None and self.screen.active:
-                                self.screen.disconnect()
-                            await self.runner.refresh_session()
-                            self.actions_since_refresh = 0
-                        except Exception as exc:
-                            print("Idle session refresh failed:", exc, flush=True)
+                    self._housekeeping = True
+                    try:
+                        async with self.busy:
+                            try:
+                                if self.screen is not None and self.screen.active:
+                                    self.screen.disconnect()
+                                await self.runner.refresh_session()
+                                self.actions_since_refresh = 0
+                            except Exception as exc:
+                                print("Idle session refresh failed:", exc, flush=True)
+                    finally:
+                        self._housekeeping = False
 
             # Low-frequency lightweight probe (GET /status only — zero /appium/settings churn).
-            if self.runner is not None and (now - self._last_probe) >= probe_interval:
+            if self.runner is not None and self._active_transfers == 0 and (now - self._last_probe) >= probe_interval:
                 self._last_probe = now
                 if not self.busy.locked():
-                    async with self.busy:
-                        try:
-                            await self.runner.lightweight_probe()
-                        except Exception as exc:
-                            print("Lightweight probe failed, recovering:", exc, flush=True)
+                    self._housekeeping = True
+                    try:
+                        async with self.busy:
                             try:
-                                if self.screen is not None:
-                                    self.screen.disconnect()
-                                await self.runner.recover()
-                                self.actions_since_refresh = 0
-                            except Exception as rec_exc:
-                                print("Recovery failed:", rec_exc, flush=True)
+                                await self.runner.lightweight_probe()
+                            except Exception as exc:
+                                print("Lightweight probe failed, recovering:", exc, flush=True)
+                                try:
+                                    if self.screen is not None:
+                                        self.screen.disconnect()
+                                    await self.runner.recover()
+                                    self.actions_since_refresh = 0
+                                except Exception as rec_exc:
+                                    print("Recovery failed:", rec_exc, flush=True)
+                    finally:
+                        self._housekeeping = False
 
     async def dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op")
@@ -663,15 +682,30 @@ class DeviceDaemon:
         if op == "transfer":
             params = req.get("params") or {}
             timeout = float(params.get("timeout", 90.0))
-            return await asyncio.wait_for(
-                perform_transfer(self.udid, self.tunnel, params, sandbox_pool=self.sandbox_pool),
-                timeout=timeout,
-            )
+            self.last_activity = time.monotonic()
+            self._active_transfers += 1
+            try:
+                return await asyncio.wait_for(
+                    perform_transfer(self.udid, self.tunnel, params, sandbox_pool=self.sandbox_pool),
+                    timeout=timeout,
+                )
+            finally:
+                self._active_transfers -= 1
+                self.last_activity = time.monotonic()
 
         if self.busy.locked():
-            raise RuntimeError(f"Device {self.udid} is currently executing another command")
+            if self._housekeeping:
+                # Never reject a real user command just because a background 30s health probe is running.
+                try:
+                    await asyncio.wait_for(self.busy.acquire(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    raise RuntimeError(f"Device {self.udid} is busy finishing background health recovery") from None
+            else:
+                raise RuntimeError(f"Device {self.udid} is currently executing another command")
+        else:
+            await self.busy.acquire()
 
-        async with self.busy:
+        try:
             self.last_activity = time.monotonic()
             loop = asyncio.get_running_loop()
 
@@ -718,6 +752,9 @@ class DeviceDaemon:
                 return await self._op_execute_steps(req, loop)
 
             raise ValueError(f"Unknown daemon op: {op}")
+        finally:
+            self.last_activity = time.monotonic()
+            self.busy.release()
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         def send(**fields: Any) -> None:

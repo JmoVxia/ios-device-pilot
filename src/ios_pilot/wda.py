@@ -19,7 +19,10 @@ from urllib.parse import quote
 
 
 class WDAError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status: int | None = None, wda_error: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.wda_error = wda_error
 
 
 class Client:
@@ -118,7 +121,12 @@ class Client:
                 value = result.get("value")
                 if not 200 <= resp.status < 300 or (isinstance(value, dict) and value.get("error")):
                     msg = value.get("message") if isinstance(value, dict) else str(value)
-                    raise WDAError(f"{full_path} HTTP {resp.status} {str(msg)[:360]}")
+                    err_code = str(value.get("error")) if isinstance(value, dict) and value.get("error") else None
+                    raise WDAError(
+                        f"{full_path} HTTP {resp.status} {str(msg)[:360]}",
+                        status=resp.status,
+                        wda_error=err_code,
+                    )
                 return result
 
         raise WDAError(f"{method} {full_path} exhausted retries")
@@ -175,7 +183,12 @@ class Client:
         return self.post("/actions", payload, timeout=timeout)
 
     def tap_xy(self, x: int, y: int, timeout: float = 6.0) -> Any:
-        """Fast single tap via W3C /actions pointer (bypasses legacy /wda/tap snapshot overhead)."""
+        """Fast single tap via W3C /actions pointer (bypasses legacy /wda/tap snapshot overhead).
+
+        Safety contract: NEVER blindly retry on disconnect, timeout, Code=41 lock, or HTTP 500
+        (which would risk double-tapping mutating controls). Only fall back to legacy /wda/tap
+        when the WDA build deterministically reports that /actions is unsupported (404/405/unknown command).
+        """
         try:
             return self.actions(
                 [
@@ -186,8 +199,12 @@ class Client:
                 ],
                 timeout=timeout,
             )
-        except WDAError:
-            return self.post("/wda/tap", {"x": x, "y": y}, timeout=timeout)
+        except WDAError as exc:
+            err_kind = (exc.wda_error or "").lower()
+            err_text = str(exc).lower()
+            if exc.status in (404, 405) or err_kind in ("unknown command", "unsupported operation") or "unknown command" in err_text:
+                return self.post("/wda/tap", {"x": x, "y": y}, timeout=timeout)
+            raise
 
     def pruned_tree(
         self,

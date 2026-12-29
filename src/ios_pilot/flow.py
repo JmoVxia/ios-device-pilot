@@ -503,15 +503,20 @@ class FlowEngine:
             # L1: Native Apple Vision OCR (skip OCR when caller explicitly requests visual/VLM grounding)
             roi = row.get("roi") or row.get("区域")
             force_visual = bool(row.get("复杂定位") or row.get("visual"))
+            is_final_pass = time.monotonic() >= deadline
             if not force_visual and (self.loc.models.fast == "apple-vision" or is_text_assert):
-                found = self.loc.search_text(
+                # Only escalate to heavier Accurate OCR on the final pass (or explicit accurate=True)
+                # so polling loops stay ultra-lightweight (~18ms Fast OCR).
+                found, ocr_lines = self.loc.search_text_with_lines(
                     frame,
                     labels,
                     contains=is_text_assert or bool(row.get("contains")),
-                    allow_accurate_fallback=True,
+                    allow_accurate_fallback=is_final_pass or bool(row.get("accurate")),
                     roi=roi,
                 )
-                ocr_lines_for_guard = self.loc.ocr_lines(frame, accurate=False, roi=roi)
+                # Only reuse OCR lines for safety guard when full-screen OCR was run;
+                # ROI OCR misses center-screen permission/payment dialogs.
+                ocr_lines_for_guard = ocr_lines if roi is None else None
                 via = "ocr_roi" if roi is not None else "ocr"
             elif not force_visual and self.loc.models.is_available(self.loc.models.fast):
                 found = self.loc.ask_vlm(frame, labels[0], strong=False)
@@ -523,15 +528,15 @@ class FlowEngine:
                 via = "accessibility_id"
 
             # L1.5: Fast pruned accessibility tree fallback (catches icon-only buttons with 0 VLM tokens!)
-            if not found and not force_visual and not is_text_assert and time.monotonic() >= deadline:
+            if not found and not force_visual and not is_text_assert and is_final_pass:
                 found = self.find_in_pruned_tree(labels, contains=bool(row.get("contains")))
                 if found:
                     via = "pruned_tree"
 
             # L2: Local VLM fallback on timeout or explicit visual grounding (0 cloud tokens)
-            if not found and (time.monotonic() >= deadline or row.get("复杂定位") or row.get("visual")):
-                want_visual = bool(row.get("复杂定位") or row.get("visual") or cache_key in self.loc.saved)
-                if want_visual and l2_ready:
+            if not found and (is_final_pass or force_visual):
+                allow_local_vlm = l2_ready and not bool(row.get("no_vlm"))
+                if allow_local_vlm:
                     if is_text_assert:
                         if self.loc.ask_vlm(frame, f"Clearly visible: {labels[0]}", strong=True, assertion=True):
                             found, via = (0.5, 0.5), "vlm_local"
@@ -739,6 +744,11 @@ class FlowEngine:
             if self._try_w3c_pointer_batch(sub_parsed):
                 info["via"] = "w3c_actions"
                 info["sub_steps"] = len(sub_parsed)
+                if self.record_macro:
+                    for sub_act, sub_val, sub_row in sub_parsed:
+                        rec = self._compile_record_entry(sub_act, sub_val, sub_row, {}, None)
+                        if rec is not None:
+                            self.recorded_steps.append(rec)
             else:
                 sub_events = []
                 for sub_i, sp in enumerate(sub_parsed):
@@ -877,11 +887,51 @@ class FlowEngine:
                 "duration": float(row.get("秒", row.get("duration", 0.45))),
                 "hold": float(row.get("收尾停留", row.get("hold", 0.05))),
             }
-        if action in ("launch", "activate", "url", "deep_link", "home", "button", "type", "wait", "wait_settled", "control_center", "continuous_scroll", "debug_route", "debug_reset"):
-            clean = {"action": action, "value": value}
-            for k in ("duration", "interval", "count", "direction", "stop_on_end", "quiet_ms", "params", "port"):
-                if k in row:
-                    clean[k] = row[k]
+        if action in (
+            "launch",
+            "activate",
+            "foreground",
+            "url",
+            "deep_link",
+            "home",
+            "button",
+            "type",
+            "wait",
+            "wait_settled",
+            "control_center",
+            "continuous_scroll",
+            "element",
+            "assert_text",
+            "wait_for",
+            "debug_route",
+            "debug_state",
+            "debug_reset",
+            "debug_seed",
+        ):
+            clean: dict[str, Any] = {"action": action, "value": value}
+            alias_map = (
+                ("duration", ("duration", "秒")),
+                ("interval", ("interval", "间隔")),
+                ("count", ("count", "次数")),
+                ("direction", ("direction", "方向")),
+                ("stop_on_end", ("stop_on_end", "遇底停止")),
+                ("quiet_ms", ("quiet_ms", "静止毫秒")),
+                ("min_change", ("min_change",)),
+                ("bundle_id", ("bundle_id", "应用", "浏览器")),
+                ("frequency", ("frequency",)),
+                ("contains", ("contains",)),
+                ("roi", ("roi", "区域")),
+                ("timeout", ("timeout", "超时")),
+                ("params", ("params",)),
+                ("payload", ("payload",)),
+                ("scope", ("scope",)),
+                ("port", ("port",)),
+            )
+            for canonical, keys in alias_map:
+                for k in keys:
+                    if k in row and row[k] is not None:
+                        clean[canonical] = row[k]
+                        break
             return clean
         return None
 
@@ -910,8 +960,16 @@ class FlowEngine:
 
             if act in ("tap", "long_press") and st.get("anchor") and st.get("point"):
                 t0 = time.monotonic()
-                frame = self.screen.fresh(max_age_ms=120.0)
-                ok, dist = verify_patch_anchor(frame, st["anchor"])
+                # Allow a brief settle window (~0.8s) for transition animations before declaring UI drift.
+                patch_deadline = t0 + 0.8
+                ok = False
+                dist = 999.0
+                while True:
+                    frame = self.screen.fresh(max_age_ms=120.0)
+                    ok, dist = verify_patch_anchor(frame, st["anchor"])
+                    if ok or time.monotonic() >= patch_deadline:
+                        break
+                    time.sleep(0.08)
                 if ok:
                     pt = normalize_point(st["point"])
                     px = self.to_px(pt)
