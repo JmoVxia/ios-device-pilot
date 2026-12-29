@@ -19,6 +19,7 @@ from ios_pilot.farm import run_fleet
 from ios_pilot.macros import delete_macro, list_macros
 from ios_pilot.simulator import simulator_action
 from ios_pilot.transfer import list_usb_devices
+from ios_pilot.updater import get_update_notice
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -42,15 +43,15 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "observe_screen",
         "description": (
-            "Capture current device screen from the persistent MJPEG ring buffer (<15ms hot). "
-            "Default mode='ocr' returns compact text + normalized [0..1] coordinates to minimize tokens. "
-            "Use mode='image' or 'both' only when visual layout inspection is required."
+            "Capture current device screen. Default mode='ocr' returns compact text + [x,y] coordinates (<15ms hot frame, "
+            "supports roi presets for ~10-15ms OCR). Use mode='tree' for fast pruned accessibility elements (catches icon-only "
+            "buttons with zero MJPEG power and 0 VLM tokens). Use mode='image' or 'both' only when visual layout is needed."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "udid": {"type": "string"},
-                "mode": {"type": "string", "enum": ["ocr", "image", "both"], "default": "ocr"},
+                "mode": {"type": "string", "enum": ["ocr", "tree", "image", "both"], "default": "ocr"},
                 "roi": {
                     "description": "Optional ROI preset ('top','bottom','center','top_bar','bottom_bar','left','right') or [x0,y0,x1,y1] for ~10-15ms OCR."
                 },
@@ -289,6 +290,9 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
                     out["session"] = rpc(udid, "status", timeout=3.0)
             except (FileNotFoundError, ConnectionRefusedError):
                 out["session"] = {"udid": udid, "running": False}
+        update = get_update_notice(force_sync=False)
+        if update is not None:
+            out["update_available"] = update
         return [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}]
 
     if name == "macro_pilot":

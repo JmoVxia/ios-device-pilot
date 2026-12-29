@@ -19,7 +19,9 @@
 - **Self-Healing Compiled Macros (Tier 1 — 0-Token Native Replay)**: Pass `save_macro="<name>"` once an AI-explored flow succeeds. Future runs execute locally via `macro_pilot(action="run")` with merged W3C pointer chains and `< 2 ms` patch verification (**0 cloud tokens**). If UI drifts, execution halts at that exact step, self-heals locally (L1/L2) and updates the macro in place — or escalates to L3 host vision.
 - **Microsecond Local Optimizations (Tier 2)**:
   - **Single-HTTP W3C `/actions` multi-swipe & tap merging**: Contiguous taps, swipes, and pauses compile into one W3C pointer trajectory (`w3c_actions_chain`), eliminating inter-gesture HTTP gaps.
-  - **ROI-cropped Apple Vision OCR**: Pass `roi="top"|"bottom"|"top_bar"|"center"|[x0,y0,x1,y1]` to scan only ~15–25% of the frame (**~3–5x faster** than full-screen OCR, 0 tokens).
+  - **ROI-cropped Apple Vision OCR + Pruned Accessibility Tree (L1.5)**: Pass `roi="top"|"bottom"|"top_bar"|"center"` for 3–5x faster OCR, or `observe_screen(mode="tree")` to fetch a pruned accessibility tree (`excluded_attributes` + `snapshotMaxChildren=40`, ~80–150 ms, zero MJPEG power) that resolves icon-only buttons with **0 VLM tokens**.
+- **W3C `/actions` Native Taps**: Single taps use W3C pointer actions to bypass legacy `/wda/tap` snapshot overhead.
+- **Built-in Update Awareness & One-Command Upgrade**: `status` / `doctor` / `device_status` asynchronously check GitHub Releases every 24h (zero hot-path latency) and notify other machines via `update_available`; update anytime with `ios-pilot upgrade`.
   - **448px L2 visual grounding + async background warmup**: Cuts local VLM image tokens by ~65% (~250 tokens vs ~800) with zero blocking wait via `--warmup-vlm`.
 - **Multi-Device Parallel Fleet & Simulator Offload (Tier 3)**: Run suites concurrently across all connected physical iPhones (`ios-pilot farm` / `accelerate_test(mode="fleet_run")`) with automatic per-device port isolation, and offload pure UI/logic tests to fast macOS Simulators (`ios-pilot sim`).
 - **Universal `#if DEBUG` In-App Route & State Bridge (Tier 4 — 20x–100x Setup Speedup)**: Drop [`sdk/IOSPilotDebugBridge.swift`](sdk/IOSPilotDebugBridge.swift) (zero dependencies, completely compiled out in Release) into any own iOS app to jump directly to deep routes and read live state JSON over USB port forwarding in `< 10 ms`.
@@ -128,6 +130,13 @@ ios-pilot sim list
 # Jump directly to deep routes in your own #if DEBUG app (<10ms)
 ios-pilot bridge --udid <UDID> route --route editor --params '{"fixture":"sample"}'
 ios-pilot bridge --udid <UDID> state
+
+# Check for newer releases / upgrade ios-pilot + Skill on any machine
+ios-pilot upgrade --check
+ios-pilot upgrade
+
+# Inspect pruned accessibility tree (catches icon-only buttons with zero MJPEG power)
+ios-pilot observe --udid <UDID> --mode tree
 
 # Inspect optional local L2 VLM status / clear locator caches
 ios-pilot model-setup

@@ -122,6 +122,28 @@ class FakeWDAServer:
                     self._reply({"value": {"width": 393, "height": 852}})
                 elif self.path.endswith("/activeAppInfo"):
                     self._reply({"value": {"bundleId": "com.apple.Preferences"}})
+                elif self.path.startswith("/session/") and "/source?" in self.path:
+                    self._reply(
+                        {
+                            "value": {
+                                "type": "Application",
+                                "children": [
+                                    {
+                                        "type": "Button",
+                                        "label": "Back",
+                                        "name": "nav.back",
+                                        "rect": {"x": 10, "y": 44, "width": 40, "height": 40},
+                                    },
+                                    {
+                                        "type": "Button",
+                                        "label": "",
+                                        "name": "gear.icon",
+                                        "rect": {"x": 330, "y": 44, "width": 44, "height": 44},
+                                    },
+                                ],
+                            }
+                        }
+                    )
                 else:
                     self._reply({"value": {"ready": True}})
 
@@ -344,6 +366,31 @@ class CoreTests(unittest.TestCase):
             stream.disconnect()
             srv.close()
             mjpeg.close()
+
+    def test_pruned_tree_and_updater_semver(self):
+        from ios_pilot.updater import is_newer, parse_semver
+
+        self.assertEqual(parse_semver("v0.5.0"), (0, 5, 0))
+        self.assertTrue(is_newer("v0.5.0", "0.4.0"))
+        self.assertFalse(is_newer("v0.5.0", "0.5.0"))
+        self.assertFalse(is_newer("0.4.9", "0.5.0"))
+
+        srv = FakeWDAServer()
+        client = Client(srv.port, settings=DEFAULT_WDA_SETTINGS)
+        try:
+            client.connect()
+            # Single tap must now route through W3C /actions
+            client.tap_xy(100, 200)
+            self.assertTrue(any(p.endswith("/actions") for _, p in srv.requests))
+
+            items = client.pruned_tree({"width": 390, "height": 844})
+            self.assertEqual(len(items), 2)
+            self.assertEqual(items[0]["text"], "Back")
+            self.assertEqual(items[0]["id"], "nav.back")
+            self.assertEqual(items[1]["text"], "gear.icon")
+        finally:
+            client.close()
+            srv.close()
 
 
 if __name__ == "__main__":

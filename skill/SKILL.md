@@ -14,7 +14,8 @@ description: Control real physical iOS devices and transfer sandbox data/logs vi
 - **Use `#if DEBUG` bridge when available**: For own apps integrating `IOSPilotDebugBridge.swift`, use `accelerate_test(mode="debug_route"|"debug_state"|"debug_reset")` to jump straight to target screens in <10ms instead of clicking through 5+ menus.
 - **Batch consecutive steps**: Use `batch_actions` for 2–6 steps in one call; pure tap/swipe/wait chains compile into a single W3C `/actions` HTTP request.
 - **Continuous scroll**: Use `continuous_scroll(direction, count, stop_on_end=true|false)` (fixed counts compile into 1 W3C trajectory).
-- **ROI + OCR first**: Call `observe_screen(mode="ocr", roi="top"|"bottom"|"center")` (~10–15ms, 0 tokens). Only request `mode="image"` when graphics matter.
+- **ROI OCR + Pruned Tree first**: Call `observe_screen(mode="ocr", roi="top"|"bottom"|"center")` (~10–15ms, 0 tokens), or `observe_screen(mode="tree")` for icon-only buttons (~80–150ms, zero MJPEG power, 0 VLM tokens). Only request `mode="image"` when graphics matter.
+- **Update notice**: If `device_status` reports `update_available`, inform the user they can run `ios-pilot upgrade`.
 - **Parallelize across fleet & simulators**: Use `accelerate_test(mode="fleet_run")` to split suites across all connected iPhones simultaneously, and `accelerate_test(mode="simulator")` to offload pure logic checks.
 
 ## 3. Safety Guardrails & Cooling

@@ -136,7 +136,8 @@ class Client:
         self.settings_writes += 1
         if verify:
             got = self.get("/appium/settings")
-            bad = {k: got.get(k) for k, v in changes.items() if got.get(k) != v}
+            # Only verify keys recognized by the installed WDA version so newer tuning keys stay backward-compatible.
+            bad = {k: got.get(k) for k, v in changes.items() if k in got and got.get(k) != v}
             if bad:
                 raise WDAError(f"WDA settings mismatch: {bad}")
 
@@ -174,7 +175,93 @@ class Client:
         return self.post("/actions", payload, timeout=timeout)
 
     def tap_xy(self, x: int, y: int, timeout: float = 6.0) -> Any:
-        return self.post("/wda/tap", {"x": x, "y": y}, timeout=timeout)
+        """Fast single tap via W3C /actions pointer (bypasses legacy /wda/tap snapshot overhead)."""
+        try:
+            return self.actions(
+                [
+                    {"type": "pointerMove", "duration": 0, "x": x, "y": y},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pause", "duration": 25},
+                    {"type": "pointerUp", "button": 0},
+                ],
+                timeout=timeout,
+            )
+        except WDAError:
+            return self.post("/wda/tap", {"x": x, "y": y}, timeout=timeout)
+
+    def pruned_tree(
+        self,
+        window_size: dict[str, int],
+        *,
+        max_elements: int = 120,
+        timeout: float = 4.0,
+    ) -> list[dict[str, Any]]:
+        """Fetch a pruned JSON accessibility tree excluding slow WDA attributes (~80-150ms).
+
+        Ideal for icon-only buttons (back arrows, gear icons, close 'X') that OCR cannot read,
+        without invoking any local or cloud VLM.
+        """
+        raw = self.get(
+            "/source?format=json&excluded_attributes=visible,enabled,accessible,index,hittable,traits",
+            timeout=timeout,
+        )
+        tree = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(tree, dict):
+            return []
+
+        w = max(1.0, float(window_size.get("width", 390)))
+        h = max(1.0, float(window_size.get("height", 844)))
+        interactive_types = {
+            "Button",
+            "Cell",
+            "TextField",
+            "SecureTextField",
+            "SearchField",
+            "Switch",
+            "Link",
+            "Tab",
+            "Icon",
+            "StaticText",
+            "Image",
+            "MenuItem",
+            "CheckBox",
+            "Slider",
+        }
+        items: list[dict[str, Any]] = []
+        seen: set[tuple[str, int, int]] = set()
+
+        def _walk(node: dict[str, Any], depth: int) -> None:
+            if len(items) >= max_elements or depth > 26:
+                return
+            ntype = str(node.get("type") or "")
+            label = str(node.get("label") or "").strip()
+            name = str(node.get("name") or "").strip()
+            title = label or name
+            rect = node.get("rect")
+            if title and isinstance(rect, dict) and ntype in interactive_types:
+                rw, rh = float(rect.get("width", 0)), float(rect.get("height", 0))
+                if rw > 2 and rh > 2:
+                    cx = (float(rect.get("x", 0)) + rw / 2.0) / w
+                    cy = (float(rect.get("y", 0)) + rh / 2.0) / h
+                    if 0.0 < cx < 1.0 and 0.0 < cy < 1.0:
+                        dedup_key = (title, round(cx * 50), round(cy * 50))
+                        if dedup_key not in seen:
+                            seen.add(dedup_key)
+                            entry: dict[str, Any] = {
+                                "type": ntype,
+                                "text": title,
+                                "x": round(cx, 4),
+                                "y": round(cy, 4),
+                            }
+                            if name and name != title:
+                                entry["id"] = name
+                            items.append(entry)
+            for child in node.get("children") or ():
+                if isinstance(child, dict):
+                    _walk(child, depth + 1)
+
+        _walk(tree, 0)
+        return items
 
     def long_press_xy(self, x: int, y: int, duration: float = 0.8, timeout: float = 10.0) -> Any:
         return self.post("/wda/touchAndHold", {"x": x, "y": y, "duration": duration}, timeout=max(timeout, duration + 4))

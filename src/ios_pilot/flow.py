@@ -17,7 +17,7 @@ from typing import Any
 from ios_pilot.frames import Frame, ScreenStream, crop_region, thumb_delta
 from ios_pilot.macros import build_patch_anchor, verify_patch_anchor
 from ios_pilot.safety import GuardHit, check_guard
-from ios_pilot.vision import Locator, stable_digest
+from ios_pilot.vision import Locator, normalized_text, stable_digest
 from ios_pilot.wda import Client, WDAError
 
 # Bilingual action aliases mapped to canonical action names.
@@ -390,6 +390,25 @@ class FlowEngine:
                 raise
             return None
 
+    def find_in_pruned_tree(self, labels: list[str], *, contains: bool = False) -> tuple[float, float] | None:
+        """L1.5: Locate icon-only buttons / native labels via fast pruned accessibility tree (0 VLM tokens)."""
+        try:
+            items = self.c.pruned_tree(self.size, max_elements=120, timeout=3.5)
+        except WDAError:
+            return None
+        wanted = [normalized_text(v) for v in labels if normalized_text(v)]
+        if not wanted:
+            return None
+        for item in items:
+            hay = normalized_text(item.get("text", ""))
+            hay_id = normalized_text(item.get("id", ""))
+            if any(
+                (t in hay or t in hay_id) if contains else (t == hay or t == hay_id)
+                for t in wanted
+            ):
+                return normalize_point((item["x"], item["y"]))
+        return None
+
     def _run_guard_if_needed(
         self,
         frame: Frame,
@@ -502,6 +521,12 @@ class FlowEngine:
             if not found and acc_id:
                 found = self.find_element_by_id(acc_id)
                 via = "accessibility_id"
+
+            # L1.5: Fast pruned accessibility tree fallback (catches icon-only buttons with 0 VLM tokens!)
+            if not found and not force_visual and not is_text_assert and time.monotonic() >= deadline:
+                found = self.find_in_pruned_tree(labels, contains=bool(row.get("contains")))
+                if found:
+                    via = "pruned_tree"
 
             # L2: Local VLM fallback on timeout or explicit visual grounding (0 cloud tokens)
             if not found and (time.monotonic() >= deadline or row.get("复杂定位") or row.get("visual")):

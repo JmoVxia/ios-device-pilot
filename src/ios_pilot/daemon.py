@@ -29,6 +29,7 @@ from ios_pilot.frames import ScreenStream
 from ios_pilot.macros import delete_macro, list_macros, load_macro, save_macro
 from ios_pilot.transfer import discover_wda_runners, perform_transfer, resolve_connection_type
 from ios_pilot.tunnel import TunnelManager
+from ios_pilot.updater import get_update_notice
 from ios_pilot.vision import Locator, ModelManager
 from ios_pilot.wda import Runner, WDAError
 
@@ -201,6 +202,9 @@ class DeviceDaemon:
                     "window_size": self.window_size,
                 }
             )
+        update = get_update_notice(force_sync=False)
+        if update is not None:
+            base["update_available"] = update
         return base
 
     async def _op_observe(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -212,8 +216,18 @@ class DeviceDaemon:
 
         def _work() -> dict[str, Any]:
             t0 = time.monotonic()
+            # mode='tree' queries pruned AXTree directly without waking MJPEG (zero video power!).
+            if mode == "tree":
+                res: dict[str, Any] = {"window_size": size}
+                if req.get("include_app", True):
+                    info = runner.client.get("/wda/activeAppInfo")
+                    res["active_bundle"] = (info or {}).get("bundleId", "")
+                res["elements"] = runner.client.pruned_tree(size, max_elements=int(req.get("max_elements", 120)))
+                res["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                return res
+
             frame = screen.fresh(max_age_ms=120.0, require_new=require_new)
-            res: dict[str, Any] = {
+            res = {
                 "frame_ms": screen.recent_ms[-1] if screen.recent_ms else 0.0,
                 "size": list(frame.size),
                 "window_size": size,

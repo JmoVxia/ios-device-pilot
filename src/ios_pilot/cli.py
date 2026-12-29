@@ -163,6 +163,10 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
     checks["configured_default_udid"] = bool(cfg.get("default_udid"))
     checks["configured_wda_bundle_id"] = bool(cfg.get("wda_bundle_id"))
+    from ios_pilot.updater import get_update_notice
+    update = get_update_notice(force_sync=False)
+    if update is not None:
+        checks["update_available"] = update
     checks["mcp_config_snippet"] = mcp_snippet()
     _emit(checks)
     return 0
@@ -200,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("skill-install", help="Install/update thin SKILL.md into ~/.codex/skills and ~/.agents/skills")
     sub.add_parser("cache-clear", help="Clear step and cross-flow visual locator caches")
     sub.add_parser("model-setup", help="Inspect local L2 VLM status and show optional offline download instructions")
+    p_up = sub.add_parser("upgrade", help="Check for newer GitHub releases and upgrade ios-pilot + Skill in one command")
+    p_up.add_argument("--check", action="store_true", help="Only check for updates without installing")
     sub.add_parser("mcp", help="Run Stdio JSON-RPC 2.0 MCP server")
 
     p_start = sub.add_parser("start", help="Start or reuse per-device daemon and hot WDA session")
@@ -220,9 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     p_sleep.add_argument("--udid", default=argparse.SUPPRESS)
     p_sleep.add_argument("--deep", action="store_true", help="Also unload local VLM server")
 
-    p_obs = sub.add_parser("observe", help="Fast screen inspection from RAM ring buffer")
+    p_obs = sub.add_parser("observe", help="Fast screen inspection from RAM ring buffer or pruned accessibility tree")
     p_obs.add_argument("--udid", default=argparse.SUPPRESS)
-    p_obs.add_argument("--mode", choices=["ocr", "image", "both"], default="ocr")
+    p_obs.add_argument("--mode", choices=["ocr", "tree", "image", "both"], default="ocr")
     p_obs.add_argument("--roi", help="ROI preset (top/bottom/center/top_bar/bottom_bar) or JSON [x0,y0,x1,y1]")
     p_obs.add_argument("--accurate", action="store_true")
     p_obs.add_argument("--save", dest="save_path")
@@ -317,6 +323,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "skill-install":
         _emit(install_skill())
+        return 0
+    if args.cmd == "upgrade":
+        from ios_pilot.updater import perform_upgrade
+        _emit(perform_upgrade(check_only=args.check))
         return 0
     if args.cmd == "cache-clear":
         removed = []
