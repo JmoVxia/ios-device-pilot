@@ -488,8 +488,13 @@ def handle_jsonrpc(msg: dict[str, Any]) -> dict[str, Any] | None:
                 content = handle_tool_call(tool_name, tool_args)
                 result = {"content": content, "isError": False}
             except Exception as exc:
+                from ios_pilot.diagnostics import classify_error
+
+                raw_err = f"{type(exc).__name__}: {exc}"
+                diag = classify_error(exc)
+                payload = diag.to_dict(raw_err) if diag is not None else {"error": raw_err}
                 result = {
-                    "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                     "isError": True,
                 }
         else:

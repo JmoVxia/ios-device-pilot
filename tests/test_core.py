@@ -422,6 +422,36 @@ class CoreTests(unittest.TestCase):
             restored = zlib.decompress(wire, -zlib.MAX_WBITS)
             self.assertEqual(restored, payload)
 
+    def test_concurrent_port_allocation_and_diagnostics(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from ios_pilot.config import allocate_port_pair, release_port_pair
+        from ios_pilot.diagnostics import classify_error
+
+        udids = [f"CONCURRENT-DEV-{i:04d}" for i in range(8)]
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                pairs = list(pool.map(lambda u: allocate_port_pair(u, preferred_wda=18100, preferred_mjpeg=19100), udids))
+            all_ports = [p for pair in pairs for p in pair]
+            self.assertEqual(len(all_ports), 16)
+            self.assertEqual(len(set(all_ports)), 16)  # Zero collisions under 8-way concurrency!
+        finally:
+            for u in udids:
+                release_port_pair(u)
+
+        d1 = classify_error('XCTDaemonErrorDomain Code=41 "Not authorized for performing UI testing actions."')
+        self.assertIsNotNone(d1)
+        self.assertEqual(d1.code, "DEVICE_LOCKED")
+        self.assertFalse(d1.retryable)
+
+        d2 = classify_error("Provisioning profile has expired (0xe8008015)")
+        self.assertIsNotNone(d2)
+        self.assertEqual(d2.code, "WDA_SIGNATURE_EXPIRED")
+        self.assertFalse(d2.retryable)
+
+        d3 = classify_error("Please enable Developer Mode in Settings")
+        self.assertIsNotNone(d3)
+        self.assertEqual(d3.code, "DEVELOPER_MODE_OFF")
+
 
 if __name__ == "__main__":
     unittest.main()

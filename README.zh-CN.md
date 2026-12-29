@@ -23,7 +23,7 @@
 - **自愈极速宏（Tier 1）**：AI 首次探索跑通后自动固化成宏，后续 0 云端 Token 原生全速回放；界面改版时自动原地 L1/L2 自愈并更新宏，或附带压缩图交回宿主 AI。
 - **跨电脑无感版本感知 + 一键升级**：`status` / `doctor` / MCP `device_status` 每 24 小时后台异步检查 GitHub Releases（0 热路径阻塞），有新版自动提示 `update_available`；任意电脑一行 `ios-pilot upgrade` 自动升级代码并同步 `SKILL.md`。
 - **底层极限压榨（Tier 2）**：W3C `/actions` 单点点击与多段滑动合并、极速裁剪控件树 `mode="tree"`（专治纯图标，0 VLM / 0 视频流耗电）、局部 ROI 裁剪 OCR（提速 3–5×）、本地 VLM 448px 降维定位 + 后台异步预热。
-- **多真机并发 + 模拟器分流（Tier 3）**：`ios-pilot farm` 自动给多台真机分配隔离端口并发飙任务；`ios-pilot sim` 将纯逻辑回归分流至高速模拟器。
+- **多真机并发零死锁 + 生产级诊断黑匣子（v1.0.0）**：`ports.lock` 全局防撞自动分配多机端口、多真机跨进程共享单一本地 VLM 显存（防 OOM）、高频故障语义化错误码（`DEVICE_LOCKED` / `WDA_SIGNATURE_EXPIRED` / `DEVELOPER_MODE_OFF`）、出错自动零开销保存内存现场黑匣子。
 - **通用 `#if DEBUG` 应用内直达路由桥（Tier 4）**：自带零依赖单文件 [IOSPilotDebugBridge.swift](sdk/IOSPilotDebugBridge.swift)（Release 构建自动完全剔除），自家 App 拖入即可 `< 10ms` 直达深层页面并内存直读状态 JSON。
 - **智能连接降级（默认 `auto`）**：优先走 USB（极速稳定且供电），未插线时自动降级走局域网 Wi-Fi 并自适应降低 MJPEG 码率防发热；也支持 `--connection usb|wifi` 显式锁定。
 - **四级视觉降本漏斗 + 双层跨用例缓存**：`L0a` 精确步骤缓存 + `L0b` 跨用例全局元素缓存（< 2ms、0 Token）→ `L1` 本机 Apple Vision OCR（~10–40ms、0 Token）→ `L2` 可选本机热常驻小模型（0 云端 Token，空闲自动卸载）→ `L3` 本地解决不了时 MCP 自动附带 1 张压缩图交回宿主大模型接力。

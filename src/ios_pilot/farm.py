@@ -27,10 +27,7 @@ def _unique_connected_udids() -> list[str]:
 
 
 def _ensure_device_ready(udid: str, slot: int, connection: str) -> dict[str, Any]:
-    """Reuse an already-running WDA session if active; otherwise start on isolated ports."""
-    cfg = load_config()
-    base_wda = int(cfg.get("wda_port", 8100))
-    base_mjpeg = int(cfg.get("mjpeg_port", 9100))
+    """Reuse an already-running WDA session if active; otherwise let daemon auto-allocate collision-free ports."""
     state = ensure_daemon(udid)
     if state.get("mode") == "wda":
         return state
@@ -38,8 +35,6 @@ def _ensure_device_ready(udid: str, slot: int, connection: str) -> dict[str, Any
         udid,
         "start",
         timeout=65.0,
-        port=base_wda + slot,
-        mjpeg_port=base_mjpeg + slot,
         connection=connection,
     )
 

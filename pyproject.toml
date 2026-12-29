@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ios-device-pilot"
-version = "0.6.0"
+version = "1.0.0"
 description = "High-speed, low-power, zero-stall real iOS device automation engine with native MCP server and cross-agent Skill."
 readme = "README.md"
 requires-python = ">=3.10"

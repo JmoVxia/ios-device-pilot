@@ -217,6 +217,11 @@ class ScreenStream:
     def active(self) -> bool:
         return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
 
+    def peek_latest(self) -> Frame | None:
+        """Zero-cost RAM peek for failure blackbox capture — NEVER wakes an idle MJPEG stream."""
+        with self._cond:
+            return self._latest
+
     def fresh(self, max_age_ms: float = 120.0, timeout: float = 3.5, require_new: bool = False) -> Frame:
         """Return the latest frame from RAM (<15ms hot), lazily connecting if idle."""
         begin = time.monotonic()

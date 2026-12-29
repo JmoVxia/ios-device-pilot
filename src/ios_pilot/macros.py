@@ -8,6 +8,7 @@ local L1/L2 self-healing (updating the macro in place), or escalates to L3 host 
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 from pathlib import Path
 import re
@@ -72,13 +73,19 @@ def load_macro(name: str) -> dict[str, Any]:
 def save_macro(name: str, payload: dict[str, Any]) -> Path:
     path = macro_path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = path.with_suffix(".lock")
     payload = dict(payload)
     payload["name"] = validate_macro_name(name)
     payload["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-        tmp = Path(fh.name)
-    tmp.replace(path)
+    with lock_file.open("a") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                tmp = Path(fh.name)
+            tmp.replace(path)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return path
 
 

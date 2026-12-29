@@ -172,6 +172,112 @@ def resolve_python_executable() -> str:
     return sys.executable
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def allocate_port_pair(
+    udid: str,
+    *,
+    preferred_wda: int = 8100,
+    preferred_mjpeg: int = 9100,
+    explicit: bool = False,
+) -> tuple[int, int]:
+    """Cross-process lock-protected port allocator preventing multi-device port collisions."""
+    udid = validate_udid(udid)
+    CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = CACHE_DIR / "ports.lock"
+    leases_path = CACHE_DIR / "port_leases.json"
+
+    with lock_path.open("a") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            leases: dict[str, dict[str, int]] = {}
+            if leases_path.is_file():
+                try:
+                    raw = json.loads(leases_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        leases = {
+                            k: v
+                            for k, v in raw.items()
+                            if isinstance(v, dict) and _pid_alive(int(v.get("pid", 0)))
+                        }
+                except (OSError, ValueError):
+                    leases = {}
+
+            # Reuse existing lease for this same UDID & PID if already allocated
+            used_ports: set[int] = set()
+            for dev, entry in leases.items():
+                if dev != udid:
+                    used_ports.add(int(entry.get("wda", 0)))
+                    used_ports.add(int(entry.get("mjpeg", 0)))
+
+            if explicit:
+                wda_p, mj_p = int(preferred_wda), int(preferred_mjpeg)
+                if wda_p in used_ports or mj_p in used_ports or not _port_free(wda_p) or not _port_free(mj_p):
+                    raise RuntimeError(
+                        f"Requested ports ({wda_p}, {mj_p}) are already in use; omit --port for automatic collision-free allocation."
+                    )
+            else:
+                wda_p = mj_p = 0
+                for offset in range(64):
+                    cand_w = int(preferred_wda) + offset
+                    cand_m = int(preferred_mjpeg) + offset
+                    if cand_w == cand_m or cand_w in used_ports or cand_m in used_ports:
+                        continue
+                    if _port_free(cand_w) and _port_free(cand_m):
+                        wda_p, mj_p = cand_w, cand_m
+                        break
+                if not wda_p:
+                    raise RuntimeError("Unable to find a free (wda, mjpeg) port pair after 64 offsets")
+
+            leases[udid] = {"wda": wda_p, "mjpeg": mj_p, "pid": os.getpid()}
+            tmp = leases_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(leases, indent=2), encoding="utf-8")
+            tmp.replace(leases_path)
+            return wda_p, mj_p
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def release_port_pair(udid: str) -> None:
+    lock_path = CACHE_DIR / "ports.lock"
+    leases_path = CACHE_DIR / "port_leases.json"
+    if not leases_path.is_file():
+        return
+    with lock_path.open("a") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            leases = json.loads(leases_path.read_text(encoding="utf-8"))
+            if isinstance(leases, dict) and udid in leases:
+                del leases[udid]
+                tmp = leases_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(leases, indent=2), encoding="utf-8")
+                tmp.replace(leases_path)
+        except (OSError, ValueError):
+            pass
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 @contextlib.contextmanager
 def device_lock(udid: str, name: str = "use"):
     path = device_dir(udid) / f"{name}.lock"

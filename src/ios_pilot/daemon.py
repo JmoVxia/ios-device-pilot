@@ -23,7 +23,17 @@ import traceback
 from typing import Any
 
 from ios_pilot.app_bridge import DebugBridgeClient
-from ios_pilot.config import WIFI_WDA_SETTINGS, device_dir, device_lock, load_config, validate_udid
+from ios_pilot.config import (
+    WIFI_WDA_SETTINGS,
+    allocate_port_pair,
+    cache_subdir,
+    device_dir,
+    device_lock,
+    load_config,
+    release_port_pair,
+    validate_udid,
+)
+from ios_pilot.diagnostics import classify_error
 from ios_pilot.flow import FlowEngine, GuardPausedError, NeedsHostVisionError, load_external_adapter, parse_step
 from ios_pilot.frames import ScreenStream
 from ios_pilot.macros import delete_macro, list_macros, load_macro, save_macro
@@ -111,6 +121,35 @@ class DeviceDaemon:
             self.debug_bridges[port] = bridge
         return await bridge.call(method, path, payload)
 
+    def _save_blackbox(
+        self,
+        *,
+        kind: str,
+        error_text: str,
+        diagnostic: dict[str, Any] | None = None,
+        events: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Capture failure context + zero-cost RAM frame into ~/Library/Caches/ios-pilot/blackbox."""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        box_dir = cache_subdir("blackbox") / f"{stamp}_{self.udid[-8:]}_{kind}"
+        box_dir.mkdir(parents=True, exist_ok=True)
+        meta: dict[str, Any] = {
+            "udid": self.udid,
+            "kind": kind,
+            "timestamp": stamp,
+            "error": error_text,
+            "diagnostic": diagnostic,
+            "events": events or [],
+            "power_state": self.power_state,
+        }
+        frame = self.screen.peek_latest() if self.screen is not None else None
+        if frame is not None:
+            shot = box_dir / "last_frame.jpg"
+            shot.write_bytes(frame.raw_jpeg)
+            meta["last_frame"] = str(shot)
+        (box_dir / "context.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return str(box_dir)
+
     async def start_wda(
         self,
         runner_id: str | None = None,
@@ -134,18 +173,31 @@ class DeviceDaemon:
                 )
             resolved_runner = found[0]
 
-        wda_port = int(port or self.cfg.get("wda_port", 8100))
-        mj_port = int(mjpeg_port or self.cfg.get("mjpeg_port", 9100))
+        explicit_ports = port is not None or mjpeg_port is not None
+        pref_wda = int(port if port is not None else self.cfg.get("wda_port", 8100))
+        pref_mj = int(mjpeg_port if mjpeg_port is not None else self.cfg.get("mjpeg_port", 9100))
 
         if self.runner is not None:
-            if (resolved_runner, wda_port, mj_port) != self.runner.identity:
+            if explicit_ports and (resolved_runner, pref_wda, pref_mj) != self.runner.identity:
                 raise RuntimeError(
                     f"WDA already running with {self.runner.identity}; stop it before changing runner/ports."
+                )
+            if not explicit_ports and resolved_runner != self.runner.bundle_id:
+                raise RuntimeError(
+                    f"WDA already running with runner {self.runner.bundle_id}; stop it before changing runner."
                 )
             if self.runner.is_alive():
                 return self._status_dict()
             await self.runner.recover()
             return self._status_dict()
+
+        # Cross-process collision-free port allocation (safe for concurrent multi-device startups!)
+        wda_port, mj_port = allocate_port_pair(
+            self.udid,
+            preferred_wda=pref_wda,
+            preferred_mjpeg=pref_mj,
+            explicit=explicit_ports,
+        )
 
         # Automatically use lower MJPEG bandwidth when falling back to Wi-Fi (Network).
         settings = dict(WIFI_WDA_SETTINGS if conn_type == "Network" else self.cfg.get("wda_settings", {}))
@@ -161,6 +213,7 @@ class DeviceDaemon:
         try:
             await runner.start()
         except BaseException:
+            release_port_pair(self.udid)
             await runner.close()
             raise
 
@@ -663,7 +716,18 @@ class DeviceDaemon:
             send(result=result)
         except Exception as exc:
             traceback.print_exc()
-            send(error=f"{type(exc).__name__}: {exc}")
+            raw_err = f"{type(exc).__name__}: {exc}"
+            diag = classify_error(exc)
+            diag_dict = diag.to_dict(raw_err) if diag is not None else None
+            box = self._save_blackbox(kind="error", error_text=raw_err, diagnostic=diag_dict)
+            if diag is not None:
+                send(
+                    error=f"[{diag.code}] {diag.summary} Hint: {diag.hint} (blackbox: {box}) | {raw_err}",
+                    diagnostic=diag_dict,
+                    blackbox=box,
+                )
+            else:
+                send(error=f"{raw_err} (blackbox: {box})", blackbox=box)
         finally:
             with contextlib.suppress(ConnectionError, OSError):
                 await writer.drain()
@@ -699,6 +763,7 @@ class DeviceDaemon:
             self.models.close()
             if self.runner is not None:
                 await self.runner.close()
+            release_port_pair(self.udid)
             await self.tunnel.close()
 
 

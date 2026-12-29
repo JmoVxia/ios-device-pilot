@@ -6,6 +6,7 @@ and unloads automatically during DEEP_IDLE to free RAM/GPU.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import http.client
 import json
@@ -157,59 +158,91 @@ class ModelManager:
             if self._proc is not None and self._proc.poll() is None and self._port is not None:
                 return "127.0.0.1", self._port, "/v1", False
 
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", 0))
-                self._port = sock.getsockname()[1]
-
-            log_path = find_asset_dir("model") / "llama-runtime.log"
-            with log_path.open("ab") as log_file:
-                # Keep prompt KV cache enabled (no --cache-ram 0) for fast repeated vision calls.
-                self._proc = subprocess.Popen(
-                    [
-                        str(binary),
-                        "--offline",
-                        "--host",
-                        "127.0.0.1",
-                        "--port",
-                        str(self._port),
-                        "-m",
-                        str(weights),
-                        "--mmproj",
-                        str(projector),
-                        "--alias",
-                        model,
-                        "-ngl",
-                        "99",
-                        "-c",
-                        "4096",
-                        "--parallel",
-                        "1",
-                        "--image-max-tokens",
-                        "768",
-                        "--no-webui",
-                        "--log-disable",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_file,
-                    stderr=log_file,
-                    start_new_session=True,
-                )
-
-            deadline = time.monotonic() + 45.0
-            while self._proc.poll() is None and time.monotonic() < deadline:
-                conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=1.0)
+            # Cross-process shared local VLM guard: multiple device daemons share ONE llama-server
+            # instance so parallel multi-device runs never duplicate multi-GB GPU weights or OOM!
+            shared_lock = cache_subdir("model") / "vlm.lock"
+            shared_meta = cache_subdir("model") / "shared_server.json"
+            with shared_lock.open("a") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
                 try:
-                    conn.request("GET", "/health")
-                    if conn.getresponse().status == 200:
-                        return "127.0.0.1", self._port, "/v1", False
-                except OSError:
-                    pass
-                finally:
-                    conn.close()
-                time.sleep(0.1)
+                    if shared_meta.is_file():
+                        try:
+                            meta = json.loads(shared_meta.read_text(encoding="utf-8"))
+                            if meta.get("model") == model and int(meta.get("port", 0)) > 0:
+                                conn = http.client.HTTPConnection("127.0.0.1", int(meta["port"]), timeout=1.0)
+                                try:
+                                    conn.request("GET", "/health")
+                                    if conn.getresponse().status == 200:
+                                        self._port = int(meta["port"])
+                                        return "127.0.0.1", self._port, "/v1", False
+                                except OSError:
+                                    pass
+                                finally:
+                                    conn.close()
+                        except (OSError, ValueError):
+                            pass
 
-            self.close()
-            raise RuntimeError(f"Local llama-server failed to start. Check {log_path}")
+                    with socket.socket() as sock:
+                        sock.bind(("127.0.0.1", 0))
+                        self._port = sock.getsockname()[1]
+
+                    log_path = find_asset_dir("model") / "llama-runtime.log"
+                    with log_path.open("ab") as log_file:
+                        # Keep prompt KV cache enabled (no --cache-ram 0) for fast repeated vision calls.
+                        self._proc = subprocess.Popen(
+                            [
+                                str(binary),
+                                "--offline",
+                                "--host",
+                                "127.0.0.1",
+                                "--port",
+                                str(self._port),
+                                "-m",
+                                str(weights),
+                                "--mmproj",
+                                str(projector),
+                                "--alias",
+                                model,
+                                "-ngl",
+                                "99",
+                                "-c",
+                                "4096",
+                                "--parallel",
+                                "2",
+                                "--image-max-tokens",
+                                "768",
+                                "--no-webui",
+                                "--log-disable",
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            stdout=log_file,
+                            stderr=log_file,
+                            start_new_session=True,
+                        )
+
+                    deadline = time.monotonic() + 45.0
+                    while self._proc.poll() is None and time.monotonic() < deadline:
+                        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=1.0)
+                        try:
+                            conn.request("GET", "/health")
+                            if conn.getresponse().status == 200:
+                                tmp = shared_meta.with_suffix(".tmp")
+                                tmp.write_text(
+                                    json.dumps({"model": model, "port": self._port, "pid": self._proc.pid}),
+                                    encoding="utf-8",
+                                )
+                                tmp.replace(shared_meta)
+                                return "127.0.0.1", self._port, "/v1", False
+                        except OSError:
+                            pass
+                        finally:
+                            conn.close()
+                        time.sleep(0.1)
+
+                    self.close()
+                    raise RuntimeError(f"Local llama-server failed to start. Check {log_path}")
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
     def warmup_async(self, model: str | None = None) -> bool:
         """Start local llama-server asynchronously in background so first L2 call has 0s cold start."""
