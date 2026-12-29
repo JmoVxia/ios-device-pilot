@@ -31,7 +31,11 @@
   - `L1` native macOS Apple Vision OCR (`Fast` first directly on raw JPEG bytes, `~40 ms`, `0 tokens`)
   - `L2` optional warm local VLM (`Qwen3VL-2B`, KV cache enabled, `0 cloud tokens`, auto-unloads after 10 min idle)
   - `L3` host LLM escalation — when local tiers are unavailable or uncertain, MCP automatically attaches **one compressed JPEG** so the host model (Codex/Claude/Gemini) takes over in a single turn.
-- **Built-in Universal Data Transfer**: Install `.app`/`.ipa`, list apps, push/pull/list/remove files in any app's sandbox container, launch/kill processes, and sample real-time `syslog` — zero project-specific glue code needed.
+- **Built-in Universal High-Speed Data Transfer (100% Lossless)**:
+  - **Persistent Lockdown + HouseArrest Connection Pool** (60s idle eviction): eliminates repeated TLS/service handshakes on frequent file ops.
+  - **SHA-256 Lossless Delta Sync**: automatically skips unchanged files (`0 bytes` transferred, `delta_hit: true`) across repeated push/pull runs with byte-exact integrity.
+  - **Smart Selective Lossless Compression** in `IOSPilotDebugBridge.swift` (`/__qa/pull-file`): automatically zlib-compresses compressible text/JSON/log files (~70–90% smaller) while sending `.mp4/.zip/.jpg/.png/.heic` raw with zero wasted CPU.
+  - **Filtered Syslog**: drops high-frequency gyro/sensor noise by default (`include_noise=false`).
 
 ---
 

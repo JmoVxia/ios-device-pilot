@@ -151,6 +151,8 @@ TOOLS: list[dict[str, Any]] = [
                 "path": {"type": "string", "description": "Local .app/.ipa path for install."},
                 "search": {"type": "string"},
                 "overwrite": {"type": "boolean", "default": False},
+                "incremental": {"type": "boolean", "default": True, "description": "Lossless SHA-256 delta skip for unchanged files."},
+                "include_noise": {"type": "boolean", "default": False, "description": "Include high-frequency sensor syslog lines."},
                 "seconds": {"type": "number", "default": 3.0},
                 "process": {"type": "string"},
                 "regex": {"type": "string"},

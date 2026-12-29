@@ -392,6 +392,36 @@ class CoreTests(unittest.TestCase):
             client.close()
             srv.close()
 
+    def test_sync_index_lossless_ledger_and_zlib_roundtrip(self):
+        import tempfile
+        import zlib
+        from ios_pilot.transfer import SyncIndex, file_sha256
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "sample.json"
+            payload = (json.dumps({"hello": "world", "items": list(range(200))}) * 5).encode("utf-8")
+            f.write_bytes(payload)
+            digest = file_sha256(f)
+
+            idx = SyncIndex("TEST-SYNC-UDID", "com.example.ut")
+            idx.record("/tmp/sample.json", sha256=digest, size=len(payload), remote_mtime=1700000000.5)
+            idx.save()
+
+            idx2 = SyncIndex("TEST-SYNC-UDID", "com.example.ut")
+            rec = idx2.get("/tmp/sample.json")
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["sha256"], digest)
+            self.assertEqual(rec["size"], len(payload))
+            idx2.remove("/tmp/sample.json")
+            idx2.save()
+
+            # Verify raw deflate (Apple COMPRESSION_ZLIB format) lossless compression ratio on JSON
+            comp = zlib.compressobj(level=6, wbits=-zlib.MAX_WBITS)
+            wire = comp.compress(payload) + comp.flush()
+            self.assertLess(len(wire), len(payload) * 0.2)
+            restored = zlib.decompress(wire, -zlib.MAX_WBITS)
+            self.assertEqual(restored, payload)
+
 
 if __name__ == "__main__":
     unittest.main()

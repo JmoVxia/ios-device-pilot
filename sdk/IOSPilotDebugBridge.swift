@@ -4,6 +4,7 @@
 // over USB port forwarding (default port 9200) — completely compiled out in Release builds.
 
 #if DEBUG
+import Compression
 import Foundation
 import Network
 
@@ -92,12 +93,64 @@ public final class IOSPilotDebugBridge {
             case ("POST", "/__qa/seed"):
                 let res = try await onSeed?(bodyJSON) ?? ["seeded": true]
                 return (200, ["ok": true, "result": res])
+            case ("POST", "/__qa/pull-file"):
+                guard let rel = bodyJSON["path"] as? String else {
+                    return (400, ["error": "Missing 'path'"])
+                }
+                return try pullSandboxFileSmart(relativePath: rel)
             default:
                 return (404, ["error": "Unknown route \(method) \(path)"])
             }
         } catch {
             return (500, ["error": String(describing: error)])
         }
+    }
+
+    /// Smart lossless compression: zlib-compresses compressible text/JSON/log files,
+    /// sends already-compressed media (.mp4/.zip/.jpg/.png/.heic) raw with zero CPU waste.
+    private func pullSandboxFileSmart(relativePath: String) throws -> (Int, [String: Any]) {
+        let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty, !trimmed.contains("..") else {
+            return (400, ["error": "Invalid relative sandbox path"])
+        }
+        let containerURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let targetURL = containerURL.appendingPathComponent(trimmed).standardizedFileURL
+        guard targetURL.path.hasPrefix(containerURL.standardizedFileURL.path + "/") else {
+            return (403, ["error": "Path escapes sandbox container"])
+        }
+        let raw = try Data(contentsOf: targetURL)
+        let ext = targetURL.pathExtension.lowercased()
+        let compressible: Set<String> = ["json", "log", "txt", "plist", "xml", "csv", "tsv", "html", "js", "css", "md"]
+        var codec = "raw"
+        var wire = raw
+        if compressible.contains(ext), raw.count >= 512, let compressed = zlibCompress(raw), compressed.count < raw.count {
+            codec = "zlib"
+            wire = compressed
+        }
+        return (200, [
+            "ok": true,
+            "codec": codec,
+            "raw_bytes": raw.count,
+            "wire_bytes": wire.count,
+            "data_b64": wire.base64EncodedString(),
+        ])
+    }
+
+    private func zlibCompress(_ input: Data) -> Data? {
+        let dstSize = max(input.count + 128, 1024)
+        var dst = Data(count: dstSize)
+        let outCount: Int = input.withUnsafeBytes { srcBuf in
+            dst.withUnsafeMutableBytes { dstBuf in
+                guard let srcPtr = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let dstPtr = dstBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return 0
+                }
+                return compression_encode_buffer(dstPtr, dstSize, srcPtr, input.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard outCount > 0 else { return nil }
+        dst.count = outCount
+        return dst
     }
 
     private func sendJSON(connection: NWConnection, status: Int, payload: [String: Any]) {

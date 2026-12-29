@@ -305,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--path")
     p_tr.add_argument("--search")
     p_tr.add_argument("--overwrite", action="store_true")
+    p_tr.add_argument("--no-delta", action="store_true", help="Disable lossless SHA-256 incremental skip")
+    p_tr.add_argument("--include-noise", action="store_true", help="Include high-frequency sensor/motion lines in syslog")
     p_tr.add_argument("--seconds", type=float, default=3.0)
     p_tr.add_argument("--process")
     p_tr.add_argument("--regex")
@@ -458,6 +460,8 @@ def main(argv: list[str] | None = None) -> int:
                 "path": args.path,
                 "search": args.search,
                 "overwrite": args.overwrite,
+                "incremental": not args.no_delta,
+                "include_noise": args.include_noise,
                 "seconds": args.seconds,
                 "process": args.process,
                 "regex": args.regex,

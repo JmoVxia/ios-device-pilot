@@ -27,7 +27,7 @@
 - **通用 `#if DEBUG` 应用内直达路由桥（Tier 4）**：自带零依赖单文件 [IOSPilotDebugBridge.swift](sdk/IOSPilotDebugBridge.swift)（Release 构建自动完全剔除），自家 App 拖入即可 `< 10ms` 直达深层页面并内存直读状态 JSON。
 - **智能连接降级（默认 `auto`）**：优先走 USB（极速稳定且供电），未插线时自动降级走局域网 Wi-Fi 并自适应降低 MJPEG 码率防发热；也支持 `--connection usb|wifi` 显式锁定。
 - **四级视觉降本漏斗 + 双层跨用例缓存**：`L0a` 精确步骤缓存 + `L0b` 跨用例全局元素缓存（< 2ms、0 Token）→ `L1` 本机 Apple Vision OCR（~10–40ms、0 Token）→ `L2` 可选本机热常驻小模型（0 云端 Token，空闲自动卸载）→ `L3` 本地解决不了时 MCP 自动附带 1 张压缩图交回宿主大模型接力。
-- **内置通用双向数据传输**：装包、列应用、推/拉/列/删任意 App 沙盒文件、启停进程、采样 `syslog`，常规项目零适配代码开箱即用。
+- **内置高速无损数据传输**：Lockdown + HouseArrest 常驻连接池（免重复握手）、SHA-256 字节级无损增量跳过（重复素材 0 字节跳过）、`#if DEBUG` 桥接智能选择性无损压缩（文本/JSON/日志自动 zlib 压缩，媒体文件零压缩直传）、以及 `syslog` 自动剔除陀螺仪刷屏噪音。
 
 ---
 

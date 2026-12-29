@@ -7,12 +7,15 @@ bypassing 5-10 layers of UI navigation for 20x-100x faster test setup.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import http.client
 import json
+from pathlib import Path
 import socket
 import time
 from typing import Any
+import zlib
 
 
 def _free_local_port() -> int:
@@ -93,6 +96,25 @@ class DebugBridgeClient:
                 conn.close()
 
         return await asyncio.to_thread(_http)
+
+    async def pull_file_smart(self, remote_rel_path: str, local_dst: Path, *, timeout: float = 15.0) -> dict[str, Any]:
+        """Pull a sandbox file via /__qa/pull-file with automatic raw-zlib lossless decompression."""
+        resp = await self.call("POST", "/__qa/pull-file", {"path": remote_rel_path}, timeout=timeout)
+        wire = base64.b64decode(resp["data_b64"])
+        codec = resp.get("codec", "raw")
+        raw = zlib.decompress(wire, -zlib.MAX_WBITS) if codec == "zlib" else wire
+        if len(raw) != int(resp.get("raw_bytes", len(raw))):
+            raise IOError("Decompressed size mismatch from debug bridge")
+        local_dst.parent.mkdir(parents=True, exist_ok=True)
+        local_dst.write_bytes(raw)
+        return {
+            "destination": str(local_dst),
+            "codec": codec,
+            "raw_bytes": len(raw),
+            "wire_bytes": len(wire),
+            "ratio": round(len(wire) / max(1, len(raw)), 3),
+            "_bridge_ms": resp.get("_bridge_ms"),
+        }
 
     async def close(self) -> None:
         if self._fwd is not None:

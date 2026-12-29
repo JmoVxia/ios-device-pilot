@@ -27,7 +27,7 @@ from ios_pilot.config import WIFI_WDA_SETTINGS, device_dir, device_lock, load_co
 from ios_pilot.flow import FlowEngine, GuardPausedError, NeedsHostVisionError, load_external_adapter, parse_step
 from ios_pilot.frames import ScreenStream
 from ios_pilot.macros import delete_macro, list_macros, load_macro, save_macro
-from ios_pilot.transfer import discover_wda_runners, perform_transfer, resolve_connection_type
+from ios_pilot.transfer import SandboxPool, discover_wda_runners, perform_transfer, resolve_connection_type
 from ios_pilot.tunnel import TunnelManager
 from ios_pilot.updater import get_update_notice
 from ios_pilot.vision import Locator, ModelManager
@@ -43,6 +43,7 @@ class DeviceDaemon:
         self.runner: Runner | None = None
         self.screen: ScreenStream | None = None
         self.models = ModelManager(self.cfg)
+        self.sandbox_pool = SandboxPool(self.udid, idle_ttl_sec=60.0)
         self.debug_bridges: dict[int, DebugBridgeClient] = {}
         self.window_size: dict[str, int] | None = None
         self._hot_locator: Locator | None = None
@@ -83,7 +84,10 @@ class DeviceDaemon:
 
     def _sync_transfer_bridge(self, loop: asyncio.AbstractEventLoop):
         def _call(params: dict[str, Any]) -> dict[str, Any]:
-            fut = asyncio.run_coroutine_threadsafe(perform_transfer(self.udid, self.tunnel, params), loop)
+            fut = asyncio.run_coroutine_threadsafe(
+                perform_transfer(self.udid, self.tunnel, params, sandbox_pool=self.sandbox_pool),
+                loop,
+            )
             return fut.result(timeout=float(params.get("timeout", 90.0)))
         return _call
 
@@ -534,6 +538,9 @@ class DeviceDaemon:
                         self.mjpeg_disconnects += 1
                         self.power_state = "COOLDOWN"
 
+            # Evict idle HouseArrest sandbox pool handles after 60s
+            await self.sandbox_pool.evict_if_idle()
+
             # Tier 3: DEEP_IDLE — unload local llama-server after 10m idle to free RAM/GPU.
             if self.models.unload_if_idle(model_idle):
                 self.model_unloads += 1
@@ -580,11 +587,17 @@ class DeviceDaemon:
             return self._status_dict()
         if op == "status":
             return self._status_dict()
+        if op == "stop":
+            self.stop_event.set()
+            return {"stopping": True, "udid": self.udid}
 
         if op == "transfer":
             params = req.get("params") or {}
             timeout = float(params.get("timeout", 90.0))
-            return await asyncio.wait_for(perform_transfer(self.udid, self.tunnel, params), timeout=timeout)
+            return await asyncio.wait_for(
+                perform_transfer(self.udid, self.tunnel, params, sandbox_pool=self.sandbox_pool),
+                timeout=timeout,
+            )
 
         if self.busy.locked():
             raise RuntimeError(f"Device {self.udid} is currently executing another command")
@@ -592,10 +605,6 @@ class DeviceDaemon:
         async with self.busy:
             self.last_activity = time.monotonic()
             loop = asyncio.get_running_loop()
-
-            if op == "stop":
-                self.stop_event.set()
-                return {"stopping": True, "udid": self.udid}
 
             if op == "start":
                 res = await self.start_wda(
@@ -683,6 +692,7 @@ class DeviceDaemon:
                 await asyncio.gather(self.watchdog_task, return_exceptions=True)
             if self.screen is not None:
                 self.screen.disconnect()
+            await self.sandbox_pool.close()
             for bridge in self.debug_bridges.values():
                 await bridge.close()
             self.debug_bridges.clear()
