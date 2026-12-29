@@ -91,6 +91,19 @@ class ModelManager:
     def local_running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    def is_available(self, model: str | None = None) -> bool:
+        """Return True if L2 local VLM or configured vision_url can serve visual grounding."""
+        target = model or self.strong
+        if target == "apple-vision":
+            return False
+        if self.endpoint:
+            parsed = urlparse(self.endpoint)
+            is_local = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+            return bool(is_local or self.allow_remote)
+        if not self.auto_local or _host_memory_gb() < 12.0:
+            return False
+        return _find_local_llama_assets(target) is not None
+
     def close(self) -> bool:
         with self._lock:
             proc = self._proc
@@ -274,42 +287,82 @@ class ModelManager:
 
 
 class Locator:
-    """Fast multi-tier element locator with persistent step-feature caching."""
+    """Fast 4-tier element locator with dual-layer persistent caching:
+    - L0a exact step cache (full screen thumb + local region patch)
+    - L0b cross-flow global element memory (local region patch verified, shared across all flows)
+    - L1 native Apple Vision OCR (Fast first, Accurate fallback)
+    - L2 warm local VLM (0 cloud tokens)
+    """
 
-    def __init__(self, context: Any, languages: list[str], models: ModelManager, *, cold: bool = False):
+    def __init__(
+        self,
+        context: Any,
+        languages: list[str],
+        models: ModelManager,
+        *,
+        cold: bool = False,
+        enable_cross_flow_cache: bool = True,
+        global_namespace: str = "default",
+    ):
         self.models = models
         self.languages = languages
+        self.enable_cross_flow_cache = enable_cross_flow_cache
         self.path = cache_subdir("steps") / (
             stable_digest([context, languages, models.fast, models.strong, 2]) + ".json"
         )
+        self.global_path = cache_subdir("elements") / (stable_digest([global_namespace, languages]) + ".json")
+
         self.saved: dict[str, Any] = {}
-        if not cold and self.path.exists():
-            try:
-                loaded = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    self.saved = loaded
-            except (OSError, ValueError):
-                self.saved = {}
+        self.global_saved: dict[str, Any] = {}
+        if not cold:
+            if self.path.exists():
+                try:
+                    loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        self.saved = loaded
+                except (OSError, ValueError):
+                    self.saved = {}
+            if enable_cross_flow_cache and self.global_path.exists():
+                try:
+                    loaded = json.loads(self.global_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        self.global_saved = loaded
+                except (OSError, ValueError):
+                    self.global_saved = {}
+
         self.pending: dict[str, Any] = {}
+        self.global_pending: dict[str, Any] = {}
         self._ocr_cache_fast: tuple[Any, list[tuple[str, float, float, float, float]]] | None = None
         self._ocr_cache_acc: tuple[Any, list[tuple[str, float, float, float, float]]] | None = None
         self._vlm_last: dict[tuple[str, str, bool], tuple[Any, Any]] = {}
         self.hits = 0
+        self.cross_flow_hits = 0
         self.ocr_fast_calls = 0
         self.ocr_accurate_calls = 0
         self.dedup = 0
 
-    def commit(self) -> None:
-        if not self.pending:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        merged = {**self.saved, **self.pending}
-        with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False, encoding="utf-8") as fh:
+    def _atomic_dump(self, path: Path, merged: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as fh:
             json.dump(merged, fh, ensure_ascii=False)
             tmp_path = Path(fh.name)
-        tmp_path.replace(self.path)
-        self.saved = merged
-        self.pending.clear()
+        tmp_path.replace(path)
+
+    def commit(self) -> None:
+        if self.pending:
+            merged = {**self.saved, **self.pending}
+            self._atomic_dump(self.path, merged)
+            self.saved = merged
+            self.pending.clear()
+        if self.enable_cross_flow_cache and self.global_pending:
+            merged_g = {**self.global_saved, **self.global_pending}
+            # Cap global element cache to latest 500 entries to keep reads instant.
+            if len(merged_g) > 500:
+                keys = list(merged_g.keys())[-500:]
+                merged_g = {k: merged_g[k] for k in keys}
+            self._atomic_dump(self.global_path, merged_g)
+            self.global_saved = merged_g
+            self.global_pending.clear()
 
     def ocr_lines(self, frame: Frame, *, accurate: bool = False) -> list[tuple[str, float, float, float, float]]:
         small = frame.thumb
@@ -354,28 +407,44 @@ class Locator:
                 raise ValueError(f"Ambiguous OCR match ({len(hits)} hits) for {names}; provide more context.")
         return None
 
-    def cached_point(self, key: str, frame: Frame) -> tuple[float, float] | None:
+    def cached_point(self, key: str, frame: Frame, *, global_key: str | None = None) -> tuple[tuple[float, float], str] | None:
+        # L0a: exact step cache (full-screen + local patch)
         hit = self.pending.get(key) or self.saved.get(key)
-        if not hit:
-            return None
-        x, y = hit["point"]
-        if not (0 < x < 1 and 0 < y < 1) or list(frame.size) != hit["size"]:
-            return None
-        if (
-            _gray_distance(frame.thumb, hit["screen"]) <= 2.0
-            and _gray_distance(crop_region(frame.image, x, y), hit["region"]) <= 3.5
-        ):
-            self.hits += 1
-            return (x, y)
+        if hit:
+            x, y = hit["point"]
+            if (0 < x < 1 and 0 < y < 1) and list(frame.size) == hit["size"]:
+                if (
+                    _gray_distance(frame.thumb, hit["screen"]) <= 2.0
+                    and _gray_distance(crop_region(frame.image, x, y), hit["region"]) <= 3.5
+                ):
+                    self.hits += 1
+                    return (x, y), "cache"
+
+        # L0b: cross-flow global element memory (strict local patch match works even when list content changes)
+        if self.enable_cross_flow_cache and global_key:
+            ghit = self.global_pending.get(global_key) or self.global_saved.get(global_key)
+            if ghit:
+                x, y = ghit["point"]
+                if (0 < x < 1 and 0 < y < 1) and list(frame.size) == ghit["size"]:
+                    if _gray_distance(crop_region(frame.image, x, y), ghit["region"]) <= 2.4:
+                        self.cross_flow_hits += 1
+                        return (x, y), "cross_flow_cache"
         return None
 
-    def remember(self, key: str, frame: Frame, point: tuple[float, float]) -> None:
-        self.pending[key] = {
+    def remember(self, key: str, frame: Frame, point: tuple[float, float], *, global_key: str | None = None) -> None:
+        entry = {
             "point": [round(point[0], 5), round(point[1], 5)],
             "size": list(frame.size),
             "screen": _encode_gray(frame.thumb),
             "region": _encode_gray(crop_region(frame.image, point[0], point[1])),
         }
+        self.pending[key] = entry
+        if self.enable_cross_flow_cache and global_key:
+            self.global_pending[global_key] = {
+                "point": entry["point"],
+                "size": entry["size"],
+                "region": entry["region"],
+            }
 
     def ask_vlm(self, frame: Frame, description: str, *, strong: bool = False, assertion: bool = False) -> Any:
         model = self.models.strong if strong else self.models.fast

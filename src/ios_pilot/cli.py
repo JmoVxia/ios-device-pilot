@@ -83,6 +83,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         updates["default_udid"] = validate_udid(udid)
     if args.runner:
         updates["wda_bundle_id"] = args.runner
+    if getattr(args, "connection", None):
+        updates["connection"] = args.connection
     else:
         probe_udids = [udid] if udid else [d["udid"] for d in devices]
         discovered: list[str] = []
@@ -190,11 +192,14 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("init", help="Auto-detect device/WDA, write local config, install Skill, print MCP config")
     p_init.add_argument("--udid", default=argparse.SUPPRESS)
     p_init.add_argument("--runner", help="Explicit WDA Runner bundle ID")
+    p_init.add_argument("--connection", choices=["auto", "usb", "wifi"], help="Default connection policy (default: auto)")
     p_init.add_argument("--no-skill", action="store_true")
 
     sub.add_parser("doctor", help="Check toolchain, connected devices, WDA signing, OCR, and local VLM readiness")
-    sub.add_parser("devices", help="List USB-connected iOS devices")
+    sub.add_parser("devices", help="List USB and Wi-Fi connected iOS devices")
     sub.add_parser("skill-install", help="Install/update thin SKILL.md into ~/.codex/skills and ~/.agents/skills")
+    sub.add_parser("cache-clear", help="Clear step and cross-flow visual locator caches")
+    sub.add_parser("model-setup", help="Inspect local L2 VLM status and show optional offline download instructions")
     sub.add_parser("mcp", help="Run Stdio JSON-RPC 2.0 MCP server")
 
     p_start = sub.add_parser("start", help="Start or reuse per-device daemon and hot WDA session")
@@ -202,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--runner")
     p_start.add_argument("--port", type=int)
     p_start.add_argument("--mjpeg-port", type=int)
+    p_start.add_argument("--connection", choices=["auto", "usb", "wifi"], help="Transport policy: auto (USB first, Wi-Fi fallback), usb, or wifi")
 
     p_stop = sub.add_parser("stop", help="Stop daemon, WDA session, and free local resources")
     p_stop.add_argument("--udid", default=argparse.SUPPRESS)
@@ -280,6 +286,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "skill-install":
         _emit(install_skill())
         return 0
+    if args.cmd == "cache-clear":
+        removed = []
+        for sub_name in ("steps", "elements"):
+            d = CACHE_DIR / sub_name
+            if d.exists():
+                shutil.rmtree(d)
+                removed.append(str(d))
+        _emit({"ok": True, "cleared": removed})
+        return 0
+    if args.cmd == "model-setup":
+        from ios_pilot.vision import ModelManager, _host_memory_gb
+        mgr = ModelManager(load_config())
+        model_dir = find_asset_dir("model")
+        _emit(
+            {
+                "host_ram_gb": round(_host_memory_gb(), 1),
+                "local_vlm_ready": mgr.is_available(),
+                "model_dir": str(model_dir),
+                "target_model": mgr.strong,
+                "note": (
+                    "Optional L2 local VLM (0 cloud tokens). Not required for L0 cache + L1 Apple Vision OCR + L3 host LLM fallback. "
+                    "To enable on a new Mac (>=16GB RAM), place llama-server, Qwen3VL-2B-Instruct-Q4_K_M.gguf, and mmproj-*.gguf into model_dir, "
+                    "or set vision_url in ~/.config/ios-pilot/config.json to any local OpenAI-compatible VLM (e.g. MLX / Ollama / llama-server)."
+                ),
+            }
+        )
+        return 0
 
     udid = _pick_udid(getattr(args, "udid", None))
 
@@ -315,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
                 runner=args.runner,
                 port=args.port,
                 mjpeg_port=args.mjpeg_port,
+                connection=args.connection,
             )
         )
         return 0

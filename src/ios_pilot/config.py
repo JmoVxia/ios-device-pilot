@@ -32,9 +32,20 @@ DEFAULT_WDA_SETTINGS: dict[str, Any] = {
     "mjpegScalingFactor": 60,
 }
 
+# Lower-bandwidth settings automatically selected when running over Wi-Fi (Network).
+WIFI_WDA_SETTINGS: dict[str, Any] = {
+    "waitForIdleTimeout": 0,
+    "animationCoolOffTimeout": 0,
+    "snapshotMaxDepth": 25,
+    "mjpegServerFramerate": 7,
+    "mjpegServerScreenshotQuality": 45,
+    "mjpegScalingFactor": 55,
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "default_udid": "",
     "wda_bundle_id": "",
+    "connection": "auto",  # auto (USB first, Wi-Fi fallback) | usb | wifi
     "wda_port": 8100,
     "mjpeg_port": 9100,
     "mjpeg_idle_disconnect_sec": 3.0,
@@ -48,6 +59,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "vision_api_key_env": "",
     "allow_remote_vision": False,
     "auto_enable_local_vlm": True,
+    "enable_cross_flow_cache": True,
     "languages": ["zh-Hans", "en-US"],
     "wda_settings": DEFAULT_WDA_SETTINGS,
 }
@@ -73,6 +85,7 @@ def load_config() -> dict[str, Any]:
         "IOS_QA_UDID": "default_udid",
         "IOS_PILOT_WDA_BUNDLE_ID": "wda_bundle_id",
         "IOS_QA_RUNNER": "wda_bundle_id",
+        "IOS_PILOT_CONNECTION": "connection",
         "FAST_VISION_MODEL": "fast_vision_model",
         "STRONG_VISION_MODEL": "strong_vision_model",
         "IOS_PILOT_VISION_URL": "vision_url",

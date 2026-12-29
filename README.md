@@ -20,8 +20,12 @@
   - `batch_actions` executes consecutive steps in one hot round-trip; pure coordinate tap/wait chains compile into a single W3C `/actions` HTTP call.
   - `continuous_scroll` performs tight local scrolling with `< 5 ms` RAM-frame bottom detection (**0 VLM tokens**).
   - Built-in safety guardrails automatically halt autonomous batches and return live OCR context on system permission prompts, destructive/payment dialogs, or unexpected foreground switches.
-- **3-Tier Visual Grounding Funnel (Token-Efficient)**:
-  - `L0` feature-verified step cache (`0 ms`, `0 tokens`) -> `L1` native macOS Apple Vision OCR (`Fast` first directly on raw JPEG bytes, `Accurate` fallback on miss) -> `L2` warm local VLM (KV cache enabled) -> `L3` optional remote OpenAI-compatible VLM.
+- **Smart Connection Policy (`auto`: USB-first -> Wi-Fi fallback)**: Automatically prefers USB for maximum speed, stability, and charging; seamlessly falls back to Wi-Fi (`Network`) when unplugged and automatically lowers MJPEG bitrate (`7 FPS`, quality `45`) to prevent wireless stutter and overheating. Lock to `usb` or `wifi` anytime via `--connection`.
+- **4-Tier Visual Grounding Funnel + Dual-Layer Cache (Maximum Token Savings)**:
+  - `L0a` exact step cache + `L0b` **cross-flow global element memory** (`< 2 ms`, `0 tokens` — reuses UI anchors across different flows even when list content changes)
+  - `L1` native macOS Apple Vision OCR (`Fast` first directly on raw JPEG bytes, `~40 ms`, `0 tokens`)
+  - `L2` optional warm local VLM (`Qwen3VL-2B`, KV cache enabled, `0 cloud tokens`, auto-unloads after 10 min idle)
+  - `L3` host LLM escalation — when local tiers are unavailable or uncertain, MCP automatically attaches **one compressed JPEG** so the host model (Codex/Claude/Gemini) takes over in a single turn.
 - **Built-in Universal Data Transfer**: Install `.app`/`.ipa`, list apps, push/pull/list/remove files in any app's sandbox container, launch/kill processes, and sample real-time `syslog` — zero project-specific glue code needed.
 
 ---
@@ -100,8 +104,12 @@ It also installs a concise cross-agent operating skill (`SKILL.md`) to `~/.codex
 # Check toolchain, USB devices, WDA runner discovery, Apple Vision OCR, and local VLM
 ios-pilot doctor
 
-# Start or reuse the per-device hot daemon + WDA session
-ios-pilot start --udid <UDID>
+# Start with smart connection policy (auto = USB first, Wi-Fi fallback)
+ios-pilot start --udid <UDID> --connection auto
+
+# Inspect optional local L2 VLM status / clear locator caches
+ios-pilot model-setup
+ios-pilot cache-clear
 
 # Inspect live thermal power state and metrics
 ios-pilot status --udid <UDID>
@@ -138,12 +146,14 @@ All device-specific and machine-local settings live outside the repository:
 {
   "default_udid": "<YOUR_DEVICE_UDID>",
   "wda_bundle_id": "<YOUR_SIGNED_WDA_RUNNER_BUNDLE_ID>",
+  "connection": "auto",
   "wda_port": 8100,
   "mjpeg_port": 9100,
   "mjpeg_idle_disconnect_sec": 3.0,
   "model_idle_unload_sec": 600.0,
   "session_refresh_actions": 200,
   "session_refresh_sec": 7200.0,
+  "enable_cross_flow_cache": true,
   "fast_vision_model": "apple-vision",
   "strong_vision_model": "Qwen3VL-2B-Instruct-Q4_K_M",
   "vision_url": "",

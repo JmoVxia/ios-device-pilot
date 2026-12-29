@@ -12,13 +12,18 @@ from typing import Any
 
 
 class TunnelManager:
-    """Manages a single reusable RemoteServiceDiscovery tunnel for one UDID."""
+    """Manages a single reusable RemoteServiceDiscovery tunnel for one UDID.
 
-    def __init__(self, udid: str):
+    Supports USB-first with automatic Wi-Fi (remotepairing) fallback when connection='auto'.
+    """
+
+    def __init__(self, udid: str, connection_pref: str = "auto"):
         self.udid = udid
+        self.connection_pref = connection_pref
         self._tunnel: Any = None
         self.generations = 0
         self.last_connect_ms: float | None = None
+        self.active_transport = "USB"
         self.backend = "pymobiledevice3-userspace"
 
     @staticmethod
@@ -30,14 +35,25 @@ class TunnelManager:
             return self._tunnel.rsd
         return await self.reconnect()
 
-    async def reconnect(self):
+    async def reconnect(self, connection_pref: str | None = None):
         await self.close()
         from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+        from ios_pilot.transfer import resolve_connection_type
+
+        pref = (connection_pref or self.connection_pref or "auto").lower()
+        resolved = await resolve_connection_type(self.udid, pref)
+        use_remote = resolved == "Network"
+        allow_fallback = pref == "auto"
 
         start = time.monotonic()
-        tunnel = UserspaceRsdTunnel(serial=self.udid, autopair=False)
+        tunnel = UserspaceRsdTunnel(
+            serial=self.udid,
+            autopair=False,
+            remotepairing=use_remote,
+            remotepairing_fallback=allow_fallback,
+        )
         try:
-            rsd = await asyncio.wait_for(tunnel.aopen(), timeout=14.0)
+            rsd = await asyncio.wait_for(tunnel.aopen(), timeout=16.0)
             if rsd.udid != self.udid:
                 raise RuntimeError(f"Tunnel UDID mismatch: got {rsd.udid}, expected {self.udid}")
         except BaseException:
@@ -45,6 +61,7 @@ class TunnelManager:
                 await tunnel.aclose()
             raise
         self._tunnel = tunnel
+        self.active_transport = resolved
         self.generations += 1
         self.last_connect_ms = round((time.monotonic() - start) * 1000, 2)
         return self._tunnel.rsd

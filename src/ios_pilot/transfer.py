@@ -24,6 +24,7 @@ def normalize_sandbox_path(rel_path: str) -> str:
 
 
 async def list_usb_devices() -> list[dict[str, Any]]:
+    """List all usbmux-visible physical iOS devices (USB first, then Wi-Fi Network)."""
     from pymobiledevice3 import usbmux
 
     devices = await usbmux.list_devices()
@@ -36,14 +37,36 @@ async def list_usb_devices() -> list[dict[str, Any]]:
                 "device_id": getattr(d, "devid", getattr(d, "device_id", None)),
             }
         )
+    # Sort so USB entries always precede Network (Wi-Fi) entries for the same device.
+    out.sort(key=lambda item: (0 if item["connection_type"] == "USB" else 1, item["udid"]))
     return out
 
 
-async def discover_wda_runners(udid: str) -> list[str]:
+async def resolve_connection_type(udid: str, preference: str = "auto") -> str:
+    """Resolve effective transport for a UDID: USB preferred in 'auto', fallback to 'Network' (Wi-Fi)."""
+    pref = (preference or "auto").strip().lower()
+    if pref == "usb":
+        return "USB"
+    if pref in ("wifi", "network"):
+        return "Network"
+    if pref != "auto":
+        raise ValueError(f"Invalid connection preference '{preference}'; expected auto|usb|wifi")
+
+    devices = await list_usb_devices()
+    types = [d["connection_type"] for d in devices if d["udid"] == udid]
+    if "USB" in types:
+        return "USB"
+    if "Network" in types:
+        return "Network"
+    return "USB"
+
+
+async def discover_wda_runners(udid: str, connection_pref: str = "auto") -> list[str]:
     from pymobiledevice3.lockdown import create_using_usbmux
     from pymobiledevice3.services.installation_proxy import InstallationProxyService
 
-    async with await create_using_usbmux(serial=udid, autopair=False, connection_type="USB") as conn:
+    conn_type = await resolve_connection_type(udid, connection_pref)
+    async with await create_using_usbmux(serial=udid, autopair=False, connection_type=conn_type) as conn:
         async with InstallationProxyService(conn) as proxy:
             apps = await proxy.get_apps(application_type="User")
     runners = []
@@ -139,6 +162,9 @@ async def perform_transfer(udid: str, tunnel_mgr: Any, params: dict[str, Any]) -
     if not action:
         raise ValueError("transfer requires 'action'")
 
+    conn_pref = params.get("connection") or getattr(tunnel_mgr, "connection_pref", "auto")
+    conn_type = await resolve_connection_type(udid, conn_pref)
+
     if action == "syslog":
         seconds = float(params.get("seconds", 3.0))
         pattern = params.get("regex")
@@ -147,7 +173,7 @@ async def perform_transfer(udid: str, tunnel_mgr: Any, params: dict[str, Any]) -
         rx = re.compile(pattern) if pattern else None
         captured: list[str] = []
         deadline = time.monotonic() + min(max(seconds, 0.2), 60.0)
-        async with await create_using_usbmux(serial=udid, autopair=False, connection_type="USB") as conn:
+        async with await create_using_usbmux(serial=udid, autopair=False, connection_type=conn_type) as conn:
             async with OsTraceService(conn) as stream:
                 async for entry in stream.syslog():
                     if time.monotonic() >= deadline or len(captured) >= max_lines:
@@ -159,7 +185,7 @@ async def perform_transfer(udid: str, tunnel_mgr: Any, params: dict[str, Any]) -
                     if rx and not rx.search(line):
                         continue
                     captured.append(line)
-        return {"lines": captured, "count": len(captured)}
+        return {"lines": captured, "count": len(captured), "connection_type": conn_type}
 
     if action in ("processes", "launch", "kill"):
         from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
@@ -189,7 +215,7 @@ async def perform_transfer(udid: str, tunnel_mgr: Any, params: dict[str, Any]) -
                     await pc.kill(int(pid))
                     return {"killed": True, "pid": int(pid)}
 
-    async with await create_using_usbmux(serial=udid, autopair=False, connection_type="USB") as conn:
+    async with await create_using_usbmux(serial=udid, autopair=False, connection_type=conn_type) as conn:
         if action == "install":
             app_path = Path(params["path"]).expanduser().resolve()
             if not app_path.exists():

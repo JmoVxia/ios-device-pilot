@@ -244,6 +244,58 @@ class CoreTests(unittest.TestCase):
         # Notifications must return None
         self.assertIsNone(handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"}))
 
+    def test_cross_flow_element_cache_and_l3_escalation_packing(self):
+        from ios_pilot.mcp_server import _pack_action_result
+        from PIL import ImageDraw
+
+        # Build two frames: bottom half changes completely, top-left button stays identical.
+        img1 = Image.new("RGB", (200, 400), (245, 245, 245))
+        ImageDraw.Draw(img1).rectangle([20, 30, 80, 70], fill=(30, 120, 220))
+        buf1 = io.BytesIO()
+        img1.save(buf1, format="JPEG", quality=90)
+        f1 = Frame(buf1.getvalue(), time.monotonic())
+
+        img2 = Image.new("RGB", (200, 400), (245, 245, 245))
+        ImageDraw.Draw(img2).rectangle([20, 30, 80, 70], fill=(30, 120, 220))
+        ImageDraw.Draw(img2).rectangle([0, 180, 200, 400], fill=(40, 40, 40))  # big list change
+        buf2 = io.BytesIO()
+        img2.save(buf2, format="JPEG", quality=90)
+        f2 = Frame(buf2.getvalue(), time.monotonic())
+
+        models = ModelManager({"fast_vision_model": "apple-vision", "strong_vision_model": "missing-model", "auto_enable_local_vlm": False})
+        self.assertFalse(models.is_available())
+
+        ns = f"ut-cross-{time.time_ns()}"
+        loc_a = Locator("flow-A", ["en-US"], models, cold=True, enable_cross_flow_cache=True, global_namespace=ns)
+        loc_a.remember("step-a-key", f1, (0.25, 0.125), global_key="app:back_btn")
+        loc_a.commit()
+
+        # Brand new flow B with a different step key and changed list content must hit cross_flow_cache!
+        loc_b = Locator("flow-B", ["en-US"], models, cold=False, enable_cross_flow_cache=True, global_namespace=ns)
+        hit = loc_b.cached_point("step-b-key", f2, global_key="app:back_btn")
+        self.assertIsNotNone(hit)
+        pt, via = hit
+        self.assertEqual(via, "cross_flow_cache")
+        self.assertEqual(loc_b.cross_flow_hits, 1)
+        self.assertAlmostEqual(pt[0], 0.25, places=3)
+
+        # Verify L3 escalation packs text + image/jpeg blocks cleanly for host LLM.
+        blocks = _pack_action_result(
+            {
+                "ok": False,
+                "needs_host_vision": {
+                    "target": "gear icon",
+                    "reason": "escalated",
+                    "image_jpeg_b64": "QUJD",
+                },
+            }
+        )
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0]["type"], "text")
+        self.assertEqual(blocks[1]["type"], "image")
+        self.assertEqual(blocks[1]["mimeType"], "image/jpeg")
+        self.assertNotIn("image_jpeg_b64", blocks[0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

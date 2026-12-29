@@ -88,6 +88,28 @@ class GuardPausedError(RuntimeError):
         self.active_bundle = active_bundle
 
 
+class NeedsHostVisionError(RuntimeError):
+    """Raised when L0/L1/L2 local tiers cannot resolve a visual target and L3 host LLM should take over."""
+
+    def __init__(
+        self,
+        *,
+        target: str,
+        reason: str,
+        frame: Frame,
+        step_index: int,
+        ocr_lines: list[dict[str, Any]],
+        active_bundle: str | None = None,
+    ):
+        super().__init__(f"Needs host vision (L3) for '{target}': {reason}")
+        self.target = target
+        self.reason = reason
+        self.frame = frame
+        self.step_index = step_index
+        self.ocr_lines = ocr_lines
+        self.active_bundle = active_bundle
+
+
 def normalize_point(xy: Any) -> tuple[float, float]:
     if not isinstance(xy, (list, tuple)) or len(xy) != 2:
         raise ValueError(f"Normalized point must be [x, y] in [0, 1], got {xy!r}")
@@ -163,6 +185,7 @@ class FlowEngine:
         out_dir: Path | None = None,
         adapter: Any = None,
         guard_enabled: bool = True,
+        host_vision_fallback: bool = False,
     ):
         self.udid = udid
         self.c = client
@@ -173,6 +196,7 @@ class FlowEngine:
         self.out = out_dir
         self.adapter = adapter
         self.guard_enabled = guard_enabled
+        self.host_vision_fallback = host_vision_fallback
         self.events: list[dict[str, Any]] = []
         self.actions_executed = 0
 
@@ -362,38 +386,52 @@ class FlowEngine:
     ) -> tuple[tuple[float, float], str, Frame]:
         ext_ctx = getattr(self.adapter, "cache_context", None) if self.adapter else None
         expected_app = row.get("应用") or row.get("app") or ""
-        cache_key = stable_digest([idx, action, value, expected_app, row.get("标识") or row.get("accessibility_id"), ext_ctx])
+        acc_id = row.get("标识") or row.get("accessibility_id")
+        cache_key = stable_digest([idx, action, value, expected_app, acc_id, ext_ctx])
         labels = [value] if isinstance(value, str) else list(value or [])
         if not labels or not all(isinstance(x, str) and x for x in labels):
             raise ValueError(f"Action '{action}' requires a non-empty target description or text list")
+        global_key = stable_digest([expected_app, labels, acc_id]) if action in ("tap", "long_press") else None
 
         is_visual_assert = action == "assert_visual"
         is_text_assert = action in ("assert_text", "wait_for")
         deadline = time.monotonic() + timeout
         found: tuple[float, float] | None = None
         via = "ocr_fast"
+        l2_ready = self.loc.models.is_available()
 
         while True:
             frame = self.screen.fresh(max_age_ms=120.0)
             self._sync_orientation(frame)
 
-            # L0: Feature-verified cache hit (0ms, 0 tokens)
+            # L0a/L0b: Dual-layer feature-verified cache (0ms, 0 tokens)
             if not is_visual_assert and not row.get("no_cache"):
-                cached = self.loc.cached_point(cache_key, frame)
+                cached = self.loc.cached_point(cache_key, frame, global_key=global_key)
                 if cached is not None:
-                    return cached, "cache", frame
+                    point, cache_via = cached
+                    return point, cache_via, frame
 
             before = time.monotonic()
             ocr_lines_for_guard: list[tuple[str, float, float, float, float]] | None = None
 
             if is_visual_assert:
-                ok = self.loc.ask_vlm(frame, labels[0], strong=True, assertion=True)
-                if not ok:
+                if l2_ready:
+                    ok = self.loc.ask_vlm(frame, labels[0], strong=True, assertion=True)
+                    if ok:
+                        return (0.5, 0.5), "vlm_local", frame
                     if time.monotonic() < deadline:
                         time.sleep(0.12)
                         continue
-                    raise ValueError(f"Visual assertion failed: {labels[0]}")
-                return (0.5, 0.5), "vlm_strong", frame
+                if self.host_vision_fallback:
+                    ocr_raw = self.loc.ocr_lines(frame, accurate=False)
+                    raise NeedsHostVisionError(
+                        target=labels[0],
+                        reason="Local VLM unavailable or assertion uncertain; escalated to host LLM (L3)",
+                        frame=frame,
+                        step_index=idx + 1,
+                        ocr_lines=[{"text": t, "x": round(x, 4), "y": round(y, 4)} for t, x, y, _, _ in ocr_raw],
+                    )
+                raise ValueError(f"Visual assertion failed: {labels[0]}")
 
             # L1: Native Apple Vision OCR (Fast first, Accurate fallback on miss)
             if self.loc.models.fast == "apple-vision" or is_text_assert:
@@ -405,29 +443,43 @@ class FlowEngine:
                 )
                 ocr_lines_for_guard = self.loc.ocr_lines(frame, accurate=False)
                 via = "ocr"
-            else:
+            elif self.loc.models.is_available(self.loc.models.fast):
                 found = self.loc.ask_vlm(frame, labels[0], strong=False)
                 via = "vlm_fast"
 
             # Optional Accessibility ID fallback
-            acc_id = row.get("标识") or row.get("accessibility_id")
             if not found and acc_id:
                 found = self.find_element_by_id(acc_id)
                 via = "accessibility_id"
 
-            # L2/L3: Strong VLM fallback on timeout or explicit complex locate
+            # L2: Local VLM fallback on timeout or explicit visual grounding (0 cloud tokens)
             if not found and (time.monotonic() >= deadline or row.get("复杂定位") or row.get("visual")):
-                should_try_strong = bool(row.get("复杂定位") or row.get("visual") or cache_key in self.loc.saved)
-                if should_try_strong:
+                want_visual = bool(row.get("复杂定位") or row.get("visual") or cache_key in self.loc.saved)
+                if want_visual and l2_ready:
                     if is_text_assert:
                         if self.loc.ask_vlm(frame, f"Clearly visible: {labels[0]}", strong=True, assertion=True):
-                            found, via = (0.5, 0.5), "vlm_strong"
+                            found, via = (0.5, 0.5), "vlm_local"
                     else:
                         found = self.loc.ask_vlm(frame, labels[0], strong=True)
-                        via = "vlm_strong"
+                        via = "vlm_local"
                 if not found:
-                    # Before failing, check if a guard prompt blocked the screen!
+                    # Before escalating or failing, check if a guard prompt blocked the screen!
                     self._run_guard_if_needed(frame, step_index=idx + 1, row=row, ocr_lines=ocr_lines_for_guard)
+                    if self.host_vision_fallback:
+                        ocr_raw = ocr_lines_for_guard if ocr_lines_for_guard is not None else self.loc.ocr_lines(frame, accurate=False)
+                        reason = (
+                            "Local VLM did not locate target; escalated to host LLM (L3)"
+                            if l2_ready
+                            else "Local VLM not installed on this host; escalated to host LLM (L3)"
+                        )
+                        raise NeedsHostVisionError(
+                            target=labels[0],
+                            reason=reason,
+                            frame=frame,
+                            step_index=idx + 1,
+                            ocr_lines=[{"text": t, "x": round(x, 4), "y": round(y, 4)} for t, x, y, _, _ in ocr_raw],
+                            active_bundle=expected_app or None,
+                        )
                     raise TimeoutError(f"Target not found within {timeout}s: {labels[0]}")
 
             if found is not None:
@@ -445,7 +497,7 @@ class FlowEngine:
                             raise RuntimeError(f"Screen drifted during locate for '{labels[0]}'; tap aborted.")
                         continue
 
-                self.loc.remember(cache_key, frame, found)
+                self.loc.remember(cache_key, frame, found, global_key=global_key)
                 return found, via, frame
 
             # Check guard before sleeping so unexpected permission prompts pause immediately

@@ -219,6 +219,7 @@ class Runner:
         port: int,
         mjpeg_port: int,
         settings: dict[str, Any],
+        connection_type: str = "USB",
     ):
         self.udid = udid
         self.tunnel_mgr = tunnel_mgr
@@ -226,6 +227,7 @@ class Runner:
         self.port = port
         self.mjpeg_port = mjpeg_port
         self.settings = dict(settings)
+        self.connection_type = connection_type
         self.identity = (bundle_id, port, mjpeg_port)
         self.client = Client(port, settings=settings)
         self._forwards: list[tuple[Any, asyncio.Task]] = []
@@ -244,16 +246,24 @@ class Runner:
 
         for dest, local in ((8100, self.port), (9100, self.mjpeg_port)):
             ready = asyncio.Event()
-            fwd = UsbmuxTcpForwarder(self.udid, dest, local, ready, usbmux_connection_type="USB")
+            fwd = UsbmuxTcpForwarder(
+                self.udid,
+                dest,
+                local,
+                ready,
+                usbmux_connection_type=self.connection_type,
+            )
             task = asyncio.create_task(fwd.start("127.0.0.1"))
             self._forwards.append((fwd, task))
             waiter = asyncio.create_task(ready.wait())
             try:
-                await asyncio.wait((task, waiter), timeout=4.0, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait((task, waiter), timeout=5.0, return_when=asyncio.FIRST_COMPLETED)
                 if task.done():
                     task.result()
                 if not ready.is_set():
-                    raise RuntimeError(f"USB port forward {dest}->{local} failed to become ready")
+                    raise RuntimeError(
+                        f"{self.connection_type} port forward {dest}->{local} failed to become ready"
+                    )
             finally:
                 waiter.cancel()
 

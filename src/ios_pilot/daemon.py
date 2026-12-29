@@ -22,10 +22,10 @@ import time
 import traceback
 from typing import Any
 
-from ios_pilot.config import device_dir, device_lock, load_config, validate_udid
-from ios_pilot.flow import FlowEngine, GuardPausedError, load_external_adapter, parse_step
+from ios_pilot.config import WIFI_WDA_SETTINGS, device_dir, device_lock, load_config, validate_udid
+from ios_pilot.flow import FlowEngine, GuardPausedError, NeedsHostVisionError, load_external_adapter, parse_step
 from ios_pilot.frames import ScreenStream
-from ios_pilot.transfer import discover_wda_runners, perform_transfer
+from ios_pilot.transfer import discover_wda_runners, perform_transfer, resolve_connection_type
 from ios_pilot.tunnel import TunnelManager
 from ios_pilot.vision import Locator, ModelManager
 from ios_pilot.wda import Runner, WDAError
@@ -35,7 +35,8 @@ class DeviceDaemon:
     def __init__(self, udid: str):
         self.udid = validate_udid(udid)
         self.cfg = load_config()
-        self.tunnel = TunnelManager(self.udid)
+        self.connection_pref = str(self.cfg.get("connection", "auto") or "auto").lower()
+        self.tunnel = TunnelManager(self.udid, connection_pref=self.connection_pref)
         self.runner: Runner | None = None
         self.screen: ScreenStream | None = None
         self.models = ModelManager(self.cfg)
@@ -71,6 +72,8 @@ class DeviceDaemon:
                 context=["hot", self.udid, self.window_size],
                 languages=list(self.cfg.get("languages", ["zh-Hans", "en-US"])),
                 models=self.models,
+                enable_cross_flow_cache=bool(self.cfg.get("enable_cross_flow_cache", True)),
+                global_namespace=f"{self.udid}_{self.window_size['width']}x{self.window_size['height']}",
             )
         return self.runner, self.screen, self.window_size, self._hot_locator
 
@@ -80,11 +83,22 @@ class DeviceDaemon:
             return fut.result(timeout=float(params.get("timeout", 90.0)))
         return _call
 
-    async def start_wda(self, runner_id: str | None = None, port: int | None = None, mjpeg_port: int | None = None) -> dict[str, Any]:
+    async def start_wda(
+        self,
+        runner_id: str | None = None,
+        port: int | None = None,
+        mjpeg_port: int | None = None,
+        connection: str | None = None,
+    ) -> dict[str, Any]:
         self.cfg = load_config()
+        pref = (connection or self.cfg.get("connection") or "auto").lower()
+        self.connection_pref = pref
+        self.tunnel.connection_pref = pref
+        conn_type = await resolve_connection_type(self.udid, pref)
+
         resolved_runner = runner_id or self.cfg.get("wda_bundle_id") or ""
         if not resolved_runner:
-            found = await discover_wda_runners(self.udid)
+            found = await discover_wda_runners(self.udid, connection_pref=pref)
             if not found:
                 raise RuntimeError(
                     "No WebDriverAgent runner found on device and wda_bundle_id is unset. "
@@ -105,13 +119,16 @@ class DeviceDaemon:
             await self.runner.recover()
             return self._status_dict()
 
+        # Automatically use lower MJPEG bandwidth when falling back to Wi-Fi (Network).
+        settings = dict(WIFI_WDA_SETTINGS if conn_type == "Network" else self.cfg.get("wda_settings", {}))
         runner = Runner(
             udid=self.udid,
             tunnel_mgr=self.tunnel,
             bundle_id=resolved_runner,
             port=wda_port,
             mjpeg_port=mj_port,
-            settings=dict(self.cfg.get("wda_settings", {})),
+            settings=settings,
+            connection_type=conn_type,
         )
         try:
             await runner.start()
@@ -133,9 +150,12 @@ class DeviceDaemon:
             "udid": self.udid,
             "pid": os.getpid(),
             "mode": "wda" if self.runner is not None else "tunnel",
+            "connection_pref": self.connection_pref,
+            "connection_type": self.runner.connection_type if self.runner is not None else self.tunnel.active_transport,
             "power_state": self.power_state,
             "busy": self.busy.locked(),
             "tunnels": self.tunnel.generations,
+            "local_vlm_available": self.models.is_available(),
             "local_vlm_running": self.models.local_running,
             "total_actions": self.total_actions,
             "mjpeg_disconnects": self.mjpeg_disconnects,
@@ -225,6 +245,8 @@ class DeviceDaemon:
                 languages=list(spec.get("语言") or spec.get("languages") or self.cfg.get("languages", ["zh-Hans", "en-US"])),
                 models=self.models,
                 cold=cold,
+                enable_cross_flow_cache=bool(self.cfg.get("enable_cross_flow_cache", True)) and not cold,
+                global_namespace=f"{self.udid}_{size['width']}x{size['height']}",
             )
             if (cold or req.get("isolated_cache") or adapter is not None)
             else hot_locator
@@ -240,11 +262,13 @@ class DeviceDaemon:
             out_dir=out_dir,
             adapter=adapter,
             guard_enabled=guard,
+            host_vision_fallback=bool(req.get("host_vision_fallback", False)),
         )
 
         def _work() -> dict[str, Any]:
             t0 = time.monotonic()
             paused: dict[str, Any] | None = None
+            host_vision: dict[str, Any] | None = None
             ok = False
             try:
                 engine.run_steps(steps, emit_progress=False)
@@ -258,6 +282,17 @@ class DeviceDaemon:
                     "active_bundle": gp.active_bundle,
                     "ocr": gp.ocr_lines,
                 }
+            except NeedsHostVisionError as nv:
+                payload = nv.frame.jpeg_for_model(max_short_side=720, quality=60)
+                host_vision = {
+                    "target": nv.target,
+                    "reason": nv.reason,
+                    "step_index": nv.step_index,
+                    "active_bundle": nv.active_bundle,
+                    "ocr": nv.ocr_lines,
+                    "image_jpeg_b64": base64.b64encode(payload).decode("ascii"),
+                    "image_bytes": len(payload),
+                }
             finally:
                 self.window_size = engine.size
                 self.total_actions += engine.actions_executed
@@ -267,18 +302,27 @@ class DeviceDaemon:
             report: dict[str, Any] = {
                 "ok": ok,
                 "paused_by_guard": paused,
+                "needs_host_vision": host_vision,
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                "connection_type": runner.connection_type,
                 "events": engine.events,
                 "wda_settings_writes": runner.client.settings_writes,
                 "recent_frames_ms": list(screen.recent_ms[-10:]),
                 "cache_hits": use_locator.hits,
+                "cross_flow_hits": use_locator.cross_flow_hits,
                 "ocr_fast": use_locator.ocr_fast_calls,
                 "ocr_accurate": use_locator.ocr_accurate_calls,
                 "vlm_calls": self.models.calls,
                 "vlm_tokens": self.models.tokens,
+                "vlm_invocations": list(self.models.invocations[-5:]),
             }
             if out_dir is not None:
-                (out_dir / "run.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                save_report = dict(report)
+                if save_report.get("needs_host_vision"):
+                    nhv = dict(save_report["needs_host_vision"])
+                    nhv.pop("image_jpeg_b64", None)
+                    save_report["needs_host_vision"] = nhv
+                (out_dir / "run.json").write_text(json.dumps(save_report, ensure_ascii=False, indent=2), encoding="utf-8")
                 report["out"] = str(out_dir)
             return report
 
@@ -426,6 +470,7 @@ class DeviceDaemon:
                     runner_id=req.get("runner"),
                     port=req.get("port"),
                     mjpeg_port=req.get("mjpeg_port"),
+                    connection=req.get("connection"),
                 )
 
             if op == "power_sleep":

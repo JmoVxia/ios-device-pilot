@@ -31,6 +31,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "udid": {"type": "string", "description": "Target device UDID (optional if default_udid configured)."},
                 "auto_start": {"type": "boolean", "description": "Start daemon and WDA if not yet running.", "default": False},
+                "connection": {"type": "string", "enum": ["auto", "usb", "wifi"], "default": "auto", "description": "Transport policy: auto (USB first, Wi-Fi fallback), usb, or wifi."},
             },
         },
     },
@@ -190,11 +191,24 @@ def _resolve_udid(args: dict[str, Any]) -> str:
     )
 
 
-def _ensure_wda_ready(udid: str) -> dict[str, Any]:
+def _ensure_wda_ready(udid: str, connection: str | None = None) -> dict[str, Any]:
     state = ensure_daemon(udid)
     if state.get("mode") != "wda":
-        state = rpc(udid, "start", timeout=60.0)
+        state = rpc(udid, "start", timeout=60.0, connection=connection)
     return state
+
+
+def _pack_action_result(res: dict[str, Any]) -> list[dict[str, Any]]:
+    """Attach compressed live frame automatically when L0/L1/L2 escalate to L3 host LLM."""
+    blocks: list[dict[str, Any]] = []
+    img_b64: str | None = None
+    nhv = res.get("needs_host_vision")
+    if isinstance(nhv, dict) and nhv.get("image_jpeg_b64"):
+        img_b64 = nhv.pop("image_jpeg_b64")
+    blocks.append({"type": "text", "text": json.dumps(res, ensure_ascii=False)})
+    if img_b64:
+        blocks.append({"type": "image", "data": img_b64, "mimeType": "image/jpeg"})
+    return blocks
 
 
 def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -205,7 +219,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         if udid:
             try:
                 if args.get("auto_start"):
-                    out["session"] = _ensure_wda_ready(udid)
+                    out["session"] = _ensure_wda_ready(udid, connection=args.get("connection"))
                 else:
                     out["session"] = rpc(udid, "status", timeout=3.0)
             except (FileNotFoundError, ConnectionRefusedError):
@@ -265,8 +279,15 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
             }
         else:
             raise ValueError("tap_or_locate requires one of: point, target, or accessibility_id")
-        res = rpc(udid, "act", timeout=float(args.get("timeout", 6.0)) + 20.0, steps=[step], guard=not bool(args.get("allow_guard", False)))
-        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+        res = rpc(
+            udid,
+            "act",
+            timeout=float(args.get("timeout", 6.0)) + 20.0,
+            steps=[step],
+            guard=not bool(args.get("allow_guard", False)),
+            host_vision_fallback=True,
+        )
+        return _pack_action_result(res)
 
     if name == "batch_actions":
         steps = args.get("steps") or []
@@ -277,8 +298,9 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
             steps=steps,
             guard=bool(args.get("guard", True)),
             out=args.get("out"),
+            host_vision_fallback=True,
         )
-        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+        return _pack_action_result(res)
 
     if name == "continuous_scroll":
         res = rpc(
