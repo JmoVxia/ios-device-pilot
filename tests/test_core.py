@@ -239,7 +239,7 @@ class CoreTests(unittest.TestCase):
 
         list_resp = handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         self.assertEqual(len(list_resp["result"]["tools"]), len(TOOLS))
-        self.assertEqual(len(TOOLS), 8)
+        self.assertEqual(len(TOOLS), 10)
 
         # Notifications must return None
         self.assertIsNone(handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"}))
@@ -295,6 +295,55 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(blocks[1]["type"], "image")
         self.assertEqual(blocks[1]["mimeType"], "image/jpeg")
         self.assertNotIn("image_jpeg_b64", blocks[0]["text"])
+
+    def test_w3c_swipe_merge_and_macro_patch_replay(self):
+        from ios_pilot.macros import build_patch_anchor
+
+        srv = FakeWDAServer()
+        mjpeg = FakeMJPEGServer()
+        client = Client(srv.port, settings=DEFAULT_WDA_SETTINGS)
+        stream = ScreenStream(mjpeg.port)
+        try:
+            client.connect()
+            models = ModelManager({"fast_vision_model": "apple-vision", "strong_vision_model": "missing", "auto_enable_local_vlm": False})
+            loc = Locator("macro-ut", ["en-US"], models, cold=True)
+            engine = FlowEngine(
+                udid="TEST-UDID-0002",
+                client=client,
+                screen=stream,
+                locator=loc,
+                window_size={"width": 393, "height": 852},
+            )
+            # Fixed multi-swipe batch must compile into ONE /actions call!
+            before_reqs = len(srv.requests)
+            res = engine.continuous_scroll(direction="up", count=4, stop_on_end=False)
+            self.assertEqual(res["via"], "w3c_actions_chain")
+            self.assertEqual(res["swipes"], 4)
+            new_reqs = srv.requests[before_reqs:]
+            self.assertEqual(len(new_reqs), 1)
+            self.assertTrue(new_reqs[0][1].endswith("/actions"))
+
+            # Verify compiled macro replays patch-anchored tap + merged W3C swipes with 0 OCR/VLM calls!
+            frame = stream.fresh(max_age_ms=500.0)
+            macro = {
+                "name": "ut_macro",
+                "steps": [
+                    {"action": "tap", "target": "Btn", "point": [0.5, 0.5], "anchor": build_patch_anchor(frame, (0.5, 0.5))},
+                    {"action": "swipe", "value": [[0.5, 0.8], [0.5, 0.2]], "duration": 0.3, "hold": 0.02},
+                    {"action": "tap_xy", "value": [0.4, 0.4]},
+                ],
+            }
+            events, mutated = engine.run_compiled_macro(macro)
+            self.assertFalse(mutated)
+            self.assertEqual(events[0]["via"], "macro_patch_hit")
+            self.assertEqual(events[1]["via"], "w3c_actions")
+            self.assertEqual(events[1]["merged"], 2)
+            self.assertEqual(loc.ocr_fast_calls, 0)
+        finally:
+            client.close()
+            stream.disconnect()
+            srv.close()
+            mjpeg.close()
 
 
 if __name__ == "__main__":

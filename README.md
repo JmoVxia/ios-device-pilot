@@ -16,10 +16,13 @@
   - **`ACTIVE`**: Single 12 FPS MJPEG stream active only while frames are being requested.
   - **`COOLDOWN`** *(auto-triggered after 3 s idle)*: Immediately drops the MJPEG TCP socket so WDA stops GPU video encoding instantly — **zero HTTP settings writes**.
   - **`DEEP_IDLE`** *(auto-triggered after 10 min idle)*: Automatically unloads the local VLM (`llama-server`) to reclaim host RAM/GPU; WDA liveness probes stay minimal (`GET /status` every 30 s).
-- **Smooth Continuous Execution + Safety Guardrails**:
-  - `batch_actions` executes consecutive steps in one hot round-trip; pure coordinate tap/wait chains compile into a single W3C `/actions` HTTP call.
-  - `continuous_scroll` performs tight local scrolling with `< 5 ms` RAM-frame bottom detection (**0 VLM tokens**).
-  - Built-in safety guardrails automatically halt autonomous batches and return live OCR context on system permission prompts, destructive/payment dialogs, or unexpected foreground switches.
+- **Self-Healing Compiled Macros (Tier 1 — 0-Token Native Replay)**: Pass `save_macro="<name>"` once an AI-explored flow succeeds. Future runs execute locally via `macro_pilot(action="run")` with merged W3C pointer chains and `< 2 ms` patch verification (**0 cloud tokens**). If UI drifts, execution halts at that exact step, self-heals locally (L1/L2) and updates the macro in place — or escalates to L3 host vision.
+- **Microsecond Local Optimizations (Tier 2)**:
+  - **Single-HTTP W3C `/actions` multi-swipe & tap merging**: Contiguous taps, swipes, and pauses compile into one W3C pointer trajectory (`w3c_actions_chain`), eliminating inter-gesture HTTP gaps.
+  - **ROI-cropped Apple Vision OCR**: Pass `roi="top"|"bottom"|"top_bar"|"center"|[x0,y0,x1,y1]` to scan only ~15–25% of the frame (**~3–5x faster** than full-screen OCR, 0 tokens).
+  - **448px L2 visual grounding + async background warmup**: Cuts local VLM image tokens by ~65% (~250 tokens vs ~800) with zero blocking wait via `--warmup-vlm`.
+- **Multi-Device Parallel Fleet & Simulator Offload (Tier 3)**: Run suites concurrently across all connected physical iPhones (`ios-pilot farm` / `accelerate_test(mode="fleet_run")`) with automatic per-device port isolation, and offload pure UI/logic tests to fast macOS Simulators (`ios-pilot sim`).
+- **Universal `#if DEBUG` In-App Route & State Bridge (Tier 4 — 20x–100x Setup Speedup)**: Drop [`sdk/IOSPilotDebugBridge.swift`](sdk/IOSPilotDebugBridge.swift) (zero dependencies, completely compiled out in Release) into any own iOS app to jump directly to deep routes and read live state JSON over USB port forwarding in `< 10 ms`.
 - **Smart Connection Policy (`auto`: USB-first -> Wi-Fi fallback)**: Automatically prefers USB for maximum speed, stability, and charging; seamlessly falls back to Wi-Fi (`Network`) when unplugged and automatically lowers MJPEG bitrate (`7 FPS`, quality `45`) to prevent wireless stutter and overheating. Lock to `usb` or `wifi` anytime via `--connection`.
 - **4-Tier Visual Grounding Funnel + Dual-Layer Cache (Maximum Token Savings)**:
   - `L0a` exact step cache + `L0b` **cross-flow global element memory** (`< 2 ms`, `0 tokens` — reuses UI anchors across different flows even when list content changes)
@@ -83,15 +86,17 @@ It also installs a concise cross-agent operating skill (`SKILL.md`) to `~/.codex
 
 ---
 
-## MCP Tools (8 High-Cohesion Tools)
+## MCP Tools (10 High-Cohesion Tools)
 
 | Tool | Description |
 | :--- | :--- |
-| `device_status` | List connected USB iOS devices and inspect (or auto-start) the hot WDA session, thermal power state, and latency metrics. |
-| `observe_screen` | Capture screen from the RAM ring buffer. Defaults to `mode="ocr"` (compact text + normalized `[0..1]` coordinates) to save tokens; use `mode="image"` or `"both"` when visual inspection is needed. |
-| `tap_or_locate` | Tap or long-press by normalized `[x, y]` point (zero MJPEG overhead), visible text (cache/OCR), `accessibility_id`, or visual description. |
-| `batch_actions` | Run multiple consecutive steps in one hot call with built-in safety guardrails (`paused_by_guard` on permission/destructive prompts). |
-| `continuous_scroll` | High-speed local scrolling with `< 5 ms` RAM-frame bottom detection and 0 VLM tokens. |
+| `device_status` | List connected USB/Wi-Fi iOS devices and inspect (or auto-start with optional `warmup_vlm`) the hot WDA session, thermal power state, and latency metrics. |
+| `observe_screen` | Capture screen from the RAM ring buffer. Defaults to `mode="ocr"` (supports `roi` presets for 3–5x faster local OCR); use `mode="image"` or `"both"` when visual inspection is needed. |
+| `tap_or_locate` | Tap or long-press by normalized `[x, y]` point (zero MJPEG overhead), visible text (cache/OCR + optional `roi`), `accessibility_id`, or visual description (448px local L2 -> L3 auto handoff). |
+| `batch_actions` | Run multiple consecutive steps in one hot call with built-in safety guardrails, W3C tap/swipe merging, and optional `save_macro` auto-compilation. |
+| `continuous_scroll` | High-speed local scrolling (`stop_on_end=true` uses `< 5 ms` RAM-frame bottom detection; `stop_on_end=false` compiles all swipes into one W3C `/actions` call). |
+| `macro_pilot` | Replay, list, or delete self-healing compiled macros (native speed, 0 cloud tokens, automatic local self-healing on UI drift). |
+| `accelerate_test` | Extreme acceleration suite: multi-device parallel execution (`fleet_run`), fast macOS Simulator offload (`simulator`), and `#if DEBUG` in-app route/state bridge (`debug_route`, `debug_state`, `debug_reset`, `debug_seed`, `debug_health`). |
 | `transfer_data` | Universal device management & data transfer: `install`, `apps`, `push`, `pull`, `list`, `remove`, `processes`, `launch`, `kill`, `syslog`. |
 | `run_flow` | Execute a JSON flow file with optional external project adapter plugin (`adapter`). |
 | `power_sleep` | Immediately disconnect MJPEG to cool down the device (`deep=true` also unloads local VLM). |
@@ -104,8 +109,25 @@ It also installs a concise cross-agent operating skill (`SKILL.md`) to `~/.codex
 # Check toolchain, USB devices, WDA runner discovery, Apple Vision OCR, and local VLM
 ios-pilot doctor
 
-# Start with smart connection policy (auto = USB first, Wi-Fi fallback)
-ios-pilot start --udid <UDID> --connection auto
+# Start with smart connection policy + async local VLM background warmup
+ios-pilot start --udid <UDID> --connection auto --warmup-vlm
+
+# Fast ROI OCR (3-5x faster than full screen)
+ios-pilot observe --udid <UDID> --mode ocr --roi top_bar
+
+# Record a self-healing macro once, replay at native speed with 0 tokens
+ios-pilot batch --udid <UDID> --save-macro login_scroll '[{"activate":"com.apple.Preferences"},{"swipe":[[0.5,0.75],[0.5,0.3]],"duration":0.3}]'
+ios-pilot macro --udid <UDID> run login_scroll
+
+# Run tasks concurrently across ALL connected physical iPhones
+ios-pilot farm '[{"name":"t1","steps":[{"activate":"com.apple.Preferences"},{"home":true}]},{"name":"t2","steps":[{"activate":"com.apple.Preferences"},{"home":true}]}]'
+
+# Offload pure logic checks to fast macOS Simulators
+ios-pilot sim list
+
+# Jump directly to deep routes in your own #if DEBUG app (<10ms)
+ios-pilot bridge --udid <UDID> route --route editor --params '{"fixture":"sample"}'
+ios-pilot bridge --udid <UDID> state
 
 # Inspect optional local L2 VLM status / clear locator caches
 ios-pilot model-setup

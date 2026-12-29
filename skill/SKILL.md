@@ -1,26 +1,23 @@
 ---
 name: ios-device-pilot
-description: Control real physical iOS devices and transfer sandbox data/logs via the `ios-device-pilot` MCP server (or `ios-pilot` CLI). Use for real-device UI testing, cross-app flows, smooth continuous scrolling, screenshots, app install, and sandbox file push/pull.
+description: Control real physical iOS devices and transfer sandbox data/logs via the `ios-device-pilot` MCP server (or `ios-pilot` CLI). Use for real-device UI testing, cross-app flows, smooth continuous scrolling, screenshots, app install, sandbox file push/pull, self-healing macros, multi-device parallel runs, and #if DEBUG in-app route bridges.
 ---
 
 # iOS Device Pilot — Operating Rules
 
 ## 1. Prefer MCP Over Shell CLI
 - Use `ios-device-pilot` MCP tools directly (hot persistent session, Keep-Alive WDA, zero per-action settings flips).
-- Run `device_status(auto_start=true)` once at task start (`connection="auto"` uses USB first, falls back to Wi-Fi automatically).
+- Start with `device_status(auto_start=true)` (`connection="auto"` uses USB first, falls back to Wi-Fi automatically; pass `warmup_vlm=true` if complex visual tasks are expected).
 
-## 2. Smoothness & 4-Tier Token Discipline
-- **Trust built-in caching & local tiers**: `tap_or_locate` and `batch_actions` automatically run `L0 step/cross-flow cache (0ms, 0 tokens)` -> `L1 Apple Vision OCR (~40ms, 0 tokens)` -> `L2 local VLM (0 cloud tokens)` -> `L3 host LLM` (returns a compressed image only when local tiers fail).
-- **Batch consecutive steps**: Use `batch_actions` to execute 2–6 predictable actions in one call (`launch`, `wait_settled`, `tap`, `type`, `tap_xy`, `swipe`).
-- **Never loop single swipes**: Use `continuous_scroll(direction, count, stop_on_end=true)` for smooth local scrolling with 0 VLM tokens.
-- **OCR-first observation**: Call `observe_screen(mode="ocr")` first; only pass `mode="image"` when visual graphics/layout matter.
-- **Pure taps stay zero-frame**: When coordinates are known, pass `point=[x, y]` (`tap_xy`) so MJPEG stays idle.
+## 2. Extreme Speed & 0-Token Discipline
+- **Compile & replay repeated flows as macros**: Pass `save_macro="<name>"` on `batch_actions` once a flow succeeds, then replay future runs with `macro_pilot(action="run", name="<name>")` (native speed, 0 cloud tokens, automatic local self-healing if UI drifts).
+- **Use `#if DEBUG` bridge when available**: For own apps integrating `IOSPilotDebugBridge.swift`, use `accelerate_test(mode="debug_route"|"debug_state"|"debug_reset")` to jump straight to target screens in <10ms instead of clicking through 5+ menus.
+- **Batch consecutive steps**: Use `batch_actions` for 2–6 steps in one call; pure tap/swipe/wait chains compile into a single W3C `/actions` HTTP request.
+- **Continuous scroll**: Use `continuous_scroll(direction, count, stop_on_end=true|false)` (fixed counts compile into 1 W3C trajectory).
+- **ROI + OCR first**: Call `observe_screen(mode="ocr", roi="top"|"bottom"|"center")` (~10–15ms, 0 tokens). Only request `mode="image"` when graphics matter.
+- **Parallelize across fleet & simulators**: Use `accelerate_test(mode="fleet_run")` to split suites across all connected iPhones simultaneously, and `accelerate_test(mode="simulator")` to offload pure logic checks.
 
-## 3. Safety Guardrails (Stop & Verify)
-- Keep `guard=true` (default) on autonomous batches.
-- If a call returns `paused_by_guard` (permission prompt, destructive/payment dialog, or unexpected foreground switch), inspect the returned context first; never blindly approve destructive prompts without user confirmation.
-- Only pass `allow_guard=true` on the single step explicitly intended to interact with a system dialog.
-
-## 4. Universal Data Transfer & Cooling
-- Use `transfer_data` directly for `install`, `apps`, `push`, `pull`, `list`, `remove`, `processes`, `launch`, `kill`, and `syslog`.
-- After a long visual session, let the 3-second auto-cooldown drop MJPEG or call `power_sleep()` explicitly.
+## 3. Safety Guardrails & Cooling
+- Keep `guard=true` (default) on autonomous batches/macros. On `paused_by_guard`, inspect returned OCR before acting.
+- On `needs_host_vision`, use the attached compressed image to pick exact coordinates (L3 escalation).
+- Let the 3-second auto-cooldown drop MJPEG or call `power_sleep()` explicitly after long sessions.

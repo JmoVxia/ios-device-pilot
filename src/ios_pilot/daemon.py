@@ -22,9 +22,11 @@ import time
 import traceback
 from typing import Any
 
+from ios_pilot.app_bridge import DebugBridgeClient
 from ios_pilot.config import WIFI_WDA_SETTINGS, device_dir, device_lock, load_config, validate_udid
 from ios_pilot.flow import FlowEngine, GuardPausedError, NeedsHostVisionError, load_external_adapter, parse_step
 from ios_pilot.frames import ScreenStream
+from ios_pilot.macros import delete_macro, list_macros, load_macro, save_macro
 from ios_pilot.transfer import discover_wda_runners, perform_transfer, resolve_connection_type
 from ios_pilot.tunnel import TunnelManager
 from ios_pilot.vision import Locator, ModelManager
@@ -40,6 +42,7 @@ class DeviceDaemon:
         self.runner: Runner | None = None
         self.screen: ScreenStream | None = None
         self.models = ModelManager(self.cfg)
+        self.debug_bridges: dict[int, DebugBridgeClient] = {}
         self.window_size: dict[str, int] | None = None
         self._hot_locator: Locator | None = None
         self.busy = asyncio.Lock()
@@ -82,6 +85,26 @@ class DeviceDaemon:
             fut = asyncio.run_coroutine_threadsafe(perform_transfer(self.udid, self.tunnel, params), loop)
             return fut.result(timeout=float(params.get("timeout", 90.0)))
         return _call
+
+    def _sync_debug_bridge(self, loop: asyncio.AbstractEventLoop):
+        def _call(method: str, path: str, payload: dict[str, Any] | None, port: int = 9200) -> dict[str, Any]:
+            fut = asyncio.run_coroutine_threadsafe(self._call_debug_bridge(method, path, payload, port), loop)
+            return fut.result(timeout=10.0)
+        return _call
+
+    async def _call_debug_bridge(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        port: int = 9200,
+    ) -> dict[str, Any]:
+        bridge = self.debug_bridges.get(port)
+        if bridge is None:
+            conn_type = self.runner.connection_type if self.runner is not None else await resolve_connection_type(self.udid, self.connection_pref)
+            bridge = DebugBridgeClient(self.udid, device_port=port, connection_type=conn_type)
+            self.debug_bridges[port] = bridge
+        return await bridge.call(method, path, payload)
 
     async def start_wda(
         self,
@@ -185,6 +208,7 @@ class DeviceDaemon:
         mode = str(req.get("mode", "ocr"))
         accurate = bool(req.get("accurate", False))
         require_new = bool(req.get("require_new", False))
+        roi = req.get("roi")
 
         def _work() -> dict[str, Any]:
             t0 = time.monotonic()
@@ -194,11 +218,13 @@ class DeviceDaemon:
                 "size": list(frame.size),
                 "window_size": size,
             }
+            if roi is not None:
+                res["roi"] = roi
             if req.get("include_app", True):
                 info = runner.client.get("/wda/activeAppInfo")
                 res["active_bundle"] = (info or {}).get("bundleId", "")
             if mode in ("ocr", "both"):
-                lines = locator.ocr_lines(frame, accurate=accurate)
+                lines = locator.ocr_lines(frame, accurate=accurate, roi=roi)
                 res["ocr"] = [
                     {"text": t, "x": round(x, 4), "y": round(y, 4)}
                     for t, x, y, _w, _h in lines
@@ -252,6 +278,7 @@ class DeviceDaemon:
             else hot_locator
         )
 
+        save_macro_name = req.get("save_macro")
         engine = FlowEngine(
             udid=self.udid,
             client=runner.client,
@@ -259,20 +286,36 @@ class DeviceDaemon:
             locator=use_locator,
             window_size=size,
             transfer_cb=self._sync_transfer_bridge(loop),
+            bridge_cb=self._sync_debug_bridge(loop),
             out_dir=out_dir,
             adapter=adapter,
             guard_enabled=guard,
             host_vision_fallback=bool(req.get("host_vision_fallback", False)),
+            record_macro=bool(save_macro_name),
         )
 
         def _work() -> dict[str, Any]:
             t0 = time.monotonic()
             paused: dict[str, Any] | None = None
             host_vision: dict[str, Any] | None = None
+            saved_macro_path: str | None = None
             ok = False
             try:
                 engine.run_steps(steps, emit_progress=False)
                 ok = True
+                if save_macro_name and engine.recorded_steps:
+                    saved_macro_path = str(
+                        save_macro(
+                            save_macro_name,
+                            {
+                                "udid": self.udid,
+                                "window_size": engine.size,
+                                "steps": engine.recorded_steps,
+                                "runs": 1,
+                                "self_heals": 0,
+                            },
+                        )
+                    )
             except GuardPausedError as gp:
                 paused = {
                     "category": gp.hit.category,
@@ -303,6 +346,7 @@ class DeviceDaemon:
                 "ok": ok,
                 "paused_by_guard": paused,
                 "needs_host_vision": host_vision,
+                "saved_macro": saved_macro_path,
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
                 "connection_type": runner.connection_type,
                 "events": engine.events,
@@ -325,6 +369,80 @@ class DeviceDaemon:
                 (out_dir / "run.json").write_text(json.dumps(save_report, ensure_ascii=False, indent=2), encoding="utf-8")
                 report["out"] = str(out_dir)
             return report
+
+        return await asyncio.to_thread(_work)
+
+    async def _op_run_macro(self, req: dict[str, Any], loop: asyncio.AbstractEventLoop) -> dict[str, Any]:
+        runner, screen, size, hot_locator = self._ensure_hot_session()
+        name = str(req["name"])
+        macro = load_macro(name)
+        out_dir = Path(req["out"]).expanduser().resolve() if req.get("out") else None
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+        engine = FlowEngine(
+            udid=self.udid,
+            client=runner.client,
+            screen=screen,
+            locator=hot_locator,
+            window_size=size,
+            transfer_cb=self._sync_transfer_bridge(loop),
+            bridge_cb=self._sync_debug_bridge(loop),
+            out_dir=out_dir,
+            guard_enabled=bool(req.get("guard", True)),
+            host_vision_fallback=bool(req.get("host_vision_fallback", False)),
+        )
+
+        def _work() -> dict[str, Any]:
+            t0 = time.monotonic()
+            paused: dict[str, Any] | None = None
+            host_vision: dict[str, Any] | None = None
+            ok = False
+            mutated = False
+            try:
+                _, mutated = engine.run_compiled_macro(macro)
+                ok = True
+                save_macro(name, macro)
+            except GuardPausedError as gp:
+                paused = {
+                    "category": gp.hit.category,
+                    "reason": gp.hit.reason,
+                    "matched": gp.hit.matched,
+                    "step_index": gp.step_index,
+                    "active_bundle": gp.active_bundle,
+                    "ocr": gp.ocr_lines,
+                }
+            except NeedsHostVisionError as nv:
+                payload = nv.frame.jpeg_for_model(max_short_side=720, quality=60)
+                host_vision = {
+                    "macro": name,
+                    "target": nv.target,
+                    "reason": nv.reason,
+                    "step_index": nv.step_index,
+                    "active_bundle": nv.active_bundle,
+                    "ocr": nv.ocr_lines,
+                    "image_jpeg_b64": base64.b64encode(payload).decode("ascii"),
+                    "image_bytes": len(payload),
+                }
+            finally:
+                self.window_size = engine.size
+                self.total_actions += engine.actions_executed
+                self.actions_since_refresh += engine.actions_executed
+                hot_locator.commit()
+
+            return {
+                "ok": ok,
+                "macro": name,
+                "self_heals": engine.self_heals,
+                "macro_updated": mutated,
+                "paused_by_guard": paused,
+                "needs_host_vision": host_vision,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                "events": engine.events,
+                "wda_settings_writes": runner.client.settings_writes,
+                "vlm_calls": self.models.calls,
+                "vlm_tokens": self.models.tokens,
+            }
 
         return await asyncio.to_thread(_work)
 
@@ -466,12 +584,34 @@ class DeviceDaemon:
                 return {"stopping": True, "udid": self.udid}
 
             if op == "start":
-                return await self.start_wda(
+                res = await self.start_wda(
                     runner_id=req.get("runner"),
                     port=req.get("port"),
                     mjpeg_port=req.get("mjpeg_port"),
                     connection=req.get("connection"),
                 )
+                if req.get("warmup_vlm"):
+                    res["vlm_warmup_started"] = self.models.warmup_async()
+                return res
+
+            if op == "warmup_vlm":
+                return {"started": self.models.warmup_async(), "already_running": self.models.local_running}
+
+            if op == "list_macros":
+                return {"macros": list_macros()}
+
+            if op == "delete_macro":
+                return {"deleted": delete_macro(str(req["name"])), "name": req["name"]}
+
+            if op == "run_macro":
+                return await self._op_run_macro(req, loop)
+
+            if op == "debug_bridge":
+                method = str(req.get("method", "GET")).upper()
+                path = str(req["path"])
+                payload = req.get("payload")
+                port = int(req.get("port", 9200))
+                return await self._call_debug_bridge(method, path, payload, port)
 
             if op == "power_sleep":
                 return await self._op_power_sleep(req)
@@ -529,6 +669,9 @@ class DeviceDaemon:
                 await asyncio.gather(self.watchdog_task, return_exceptions=True)
             if self.screen is not None:
                 self.screen.disconnect()
+            for bridge in self.debug_bridges.values():
+                await bridge.close()
+            self.debug_bridges.clear()
             self.models.close()
             if self.runner is not None:
                 await self.runner.close()

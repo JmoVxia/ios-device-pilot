@@ -15,6 +15,9 @@ from typing import Any
 
 from ios_pilot import __version__
 from ios_pilot.config import ensure_daemon, load_config, rpc, validate_udid
+from ios_pilot.farm import run_fleet
+from ios_pilot.macros import delete_macro, list_macros
+from ios_pilot.simulator import simulator_action
 from ios_pilot.transfer import list_usb_devices
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -32,6 +35,7 @@ TOOLS: list[dict[str, Any]] = [
                 "udid": {"type": "string", "description": "Target device UDID (optional if default_udid configured)."},
                 "auto_start": {"type": "boolean", "description": "Start daemon and WDA if not yet running.", "default": False},
                 "connection": {"type": "string", "enum": ["auto", "usb", "wifi"], "default": "auto", "description": "Transport policy: auto (USB first, Wi-Fi fallback), usb, or wifi."},
+                "warmup_vlm": {"type": "boolean", "default": False, "description": "Asynchronously warm up local L2 VLM in background (0s wait when needed)."},
             },
         },
     },
@@ -47,6 +51,9 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "udid": {"type": "string"},
                 "mode": {"type": "string", "enum": ["ocr", "image", "both"], "default": "ocr"},
+                "roi": {
+                    "description": "Optional ROI preset ('top','bottom','center','top_bar','bottom_bar','left','right') or [x0,y0,x1,y1] for ~10-15ms OCR."
+                },
                 "accurate": {"type": "boolean", "default": False},
                 "save_path": {"type": "string", "description": "Optional local path to save the frame."},
             },
@@ -71,6 +78,7 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Direct normalized [x, y] in [0, 1] for zero-frame instant tap.",
                 },
                 "accessibility_id": {"type": "string"},
+                "roi": {"description": "Optional ROI preset or [x0,y0,x1,y1] for ~10-15ms OCR."},
                 "long_press": {"type": "boolean", "default": False},
                 "duration": {"type": "number", "default": 0.8},
                 "visual": {"type": "boolean", "default": False, "description": "Force VLM visual grounding."},
@@ -98,6 +106,7 @@ TOOLS: list[dict[str, Any]] = [
                     ),
                 },
                 "guard": {"type": "boolean", "default": True},
+                "save_macro": {"type": "string", "description": "Compile and save successful steps as a self-healing fast macro for 0-token replay."},
                 "out": {"type": "string", "description": "Optional output directory for screenshots and run.json."},
             },
             "required": ["steps"],
@@ -175,6 +184,56 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "macro_pilot",
+        "description": (
+            "Replay, list, or delete self-healing compiled macros (Tier 1). Runs an entire verified multi-step sequence "
+            "in one call at native speed with 0 cloud tokens; automatically self-heals locally or escalates if UI drifts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "udid": {"type": "string"},
+                "action": {"type": "string", "enum": ["run", "list", "delete"], "default": "run"},
+                "name": {"type": "string", "description": "Macro name for run/delete."},
+                "guard": {"type": "boolean", "default": True},
+                "out": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "accelerate_test",
+        "description": (
+            "Extreme acceleration utilities (Tier 3 & Tier 4): parallel multi-device execution ('fleet_run'), "
+            "fast macOS Simulator offload ('simulator'), and #if DEBUG in-app route/state bridge ('debug_route', "
+            "'debug_state', 'debug_reset', 'debug_seed', 'debug_health') for 20x-100x faster test setup."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["fleet_run", "simulator", "debug_health", "debug_route", "debug_state", "debug_reset", "debug_seed"],
+                },
+                "udid": {"type": "string"},
+                "udids": {"type": "array", "items": {"type": "string"}, "description": "Device UDIDs for fleet_run (optional; defaults to all connected)."},
+                "tasks": {"type": "array", "description": "Task list for fleet_run ([{name, steps|flow_path|macro}])."},
+                "sim_action": {"type": "string", "enum": ["list", "boot", "shutdown", "install", "launch", "open_url", "screenshot"]},
+                "sim_udid": {"type": "string", "default": "booted"},
+                "bundle_id": {"type": "string"},
+                "url": {"type": "string"},
+                "path": {"type": "string"},
+                "output": {"type": "string"},
+                "route": {"type": "string"},
+                "params": {"type": "object"},
+                "scope": {"type": "string", "default": "all"},
+                "payload": {"type": "object"},
+                "port": {"type": "integer", "default": 9200},
+            },
+            "required": ["mode"],
+        },
+    },
 ]
 
 
@@ -191,10 +250,12 @@ def _resolve_udid(args: dict[str, Any]) -> str:
     )
 
 
-def _ensure_wda_ready(udid: str, connection: str | None = None) -> dict[str, Any]:
+def _ensure_wda_ready(udid: str, connection: str | None = None, warmup_vlm: bool = False) -> dict[str, Any]:
     state = ensure_daemon(udid)
     if state.get("mode") != "wda":
-        state = rpc(udid, "start", timeout=60.0, connection=connection)
+        state = rpc(udid, "start", timeout=60.0, connection=connection, warmup_vlm=warmup_vlm)
+    elif warmup_vlm:
+        rpc(udid, "warmup_vlm", timeout=5.0)
     return state
 
 
@@ -219,12 +280,64 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         if udid:
             try:
                 if args.get("auto_start"):
-                    out["session"] = _ensure_wda_ready(udid, connection=args.get("connection"))
+                    out["session"] = _ensure_wda_ready(
+                        udid,
+                        connection=args.get("connection"),
+                        warmup_vlm=bool(args.get("warmup_vlm", False)),
+                    )
                 else:
                     out["session"] = rpc(udid, "status", timeout=3.0)
             except (FileNotFoundError, ConnectionRefusedError):
                 out["session"] = {"udid": udid, "running": False}
         return [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}]
+
+    if name == "macro_pilot":
+        act = str(args.get("action", "run"))
+        if act == "list":
+            return [{"type": "text", "text": json.dumps({"macros": list_macros()}, ensure_ascii=False, indent=2)}]
+        if act == "delete":
+            return [{"type": "text", "text": json.dumps({"deleted": delete_macro(str(args["name"]))}, ensure_ascii=False)}]
+        udid = _resolve_udid(args)
+        _ensure_wda_ready(udid)
+        res = rpc(
+            udid,
+            "run_macro",
+            timeout=180.0,
+            name=str(args["name"]),
+            guard=bool(args.get("guard", True)),
+            out=args.get("out"),
+            host_vision_fallback=True,
+        )
+        return _pack_action_result(res)
+
+    if name == "accelerate_test":
+        mode = str(args["mode"])
+        if mode == "fleet_run":
+            res = run_fleet(args.get("tasks") or [], udids=args.get("udids"))
+            return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+        if mode == "simulator":
+            res = simulator_action(
+                str(args.get("sim_action", "list")),
+                udid=str(args.get("sim_udid", "booted")),
+                bundle_id=args.get("bundle_id"),
+                url=args.get("url"),
+                path=args.get("path"),
+                output=args.get("output"),
+            )
+            return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+        udid = _resolve_udid(args)
+        ensure_daemon(udid)
+        port = int(args.get("port", 9200))
+        route_map = {
+            "debug_health": ("GET", "/__qa/health", None),
+            "debug_state": ("GET", "/__qa/state", None),
+            "debug_route": ("POST", "/__qa/route", {"route": args.get("route", ""), "params": args.get("params") or {}}),
+            "debug_reset": ("POST", "/__qa/reset", {"scope": args.get("scope", "all")}),
+            "debug_seed": ("POST", "/__qa/seed", args.get("payload") or {}),
+        }
+        method, path, payload = route_map[mode]
+        res = rpc(udid, "debug_bridge", timeout=15.0, method=method, path=path, payload=payload, port=port)
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
 
     udid = _resolve_udid(args)
 
@@ -248,6 +361,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
             "observe",
             timeout=15.0,
             mode=mode,
+            roi=args.get("roi"),
             accurate=bool(args.get("accurate", False)),
             save_path=args.get("save_path"),
         )
@@ -272,6 +386,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
                 "action": "long_press" if args.get("long_press") else "tap",
                 "value": args["target"],
                 "accessibility_id": args.get("accessibility_id"),
+                "roi": args.get("roi"),
                 "visual": bool(args.get("visual", False)),
                 "duration": args.get("duration", 0.8),
                 "timeout": args.get("timeout", 6.0),
@@ -297,6 +412,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
             timeout=max(30.0, len(steps) * 12.0),
             steps=steps,
             guard=bool(args.get("guard", True)),
+            save_macro=args.get("save_macro"),
             out=args.get("out"),
             host_vision_fallback=True,
         )

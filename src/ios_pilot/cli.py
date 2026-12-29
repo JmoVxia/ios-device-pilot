@@ -208,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--port", type=int)
     p_start.add_argument("--mjpeg-port", type=int)
     p_start.add_argument("--connection", choices=["auto", "usb", "wifi"], help="Transport policy: auto (USB first, Wi-Fi fallback), usb, or wifi")
+    p_start.add_argument("--warmup-vlm", action="store_true", help="Preload local L2 VLM asynchronously in background")
 
     p_stop = sub.add_parser("stop", help="Stop daemon, WDA session, and free local resources")
     p_stop.add_argument("--udid", default=argparse.SUPPRESS)
@@ -222,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     p_obs = sub.add_parser("observe", help="Fast screen inspection from RAM ring buffer")
     p_obs.add_argument("--udid", default=argparse.SUPPRESS)
     p_obs.add_argument("--mode", choices=["ocr", "image", "both"], default="ocr")
+    p_obs.add_argument("--roi", help="ROI preset (top/bottom/center/top_bar/bottom_bar) or JSON [x0,y0,x1,y1]")
     p_obs.add_argument("--accurate", action="store_true")
     p_obs.add_argument("--save", dest="save_path")
 
@@ -239,8 +241,38 @@ def main(argv: list[str] | None = None) -> int:
     p_batch = sub.add_parser("batch", help="Execute multiple steps continuously in one hot round-trip")
     p_batch.add_argument("--udid", default=argparse.SUPPRESS)
     p_batch.add_argument("steps_json", help="JSON array of steps")
+    p_batch.add_argument("--save-macro", help="Compile & save successful steps as a self-healing macro")
     p_batch.add_argument("--no-guard", action="store_true")
     p_batch.add_argument("--out")
+
+    p_macro = sub.add_parser("macro", help="Manage and replay self-healing compiled macros (0-token replay)")
+    p_macro.add_argument("--udid", default=argparse.SUPPRESS)
+    p_macro.add_argument("action", choices=["list", "run", "delete"])
+    p_macro.add_argument("name", nargs="?")
+    p_macro.add_argument("--no-guard", action="store_true")
+    p_macro.add_argument("--out")
+
+    p_farm = sub.add_parser("farm", help="Run flows or step tasks in parallel across all connected physical iOS devices")
+    p_farm.add_argument("tasks_json", help="JSON array of task objects [{name, steps|flow_path|macro}] or path to JSON file")
+    p_farm.add_argument("--udids", help="Comma-separated UDIDs (defaults to all connected devices)")
+    p_farm.add_argument("--connection", choices=["auto", "usb", "wifi"], default="auto")
+    p_farm.add_argument("--out", type=Path)
+
+    p_sim = sub.add_parser("sim", help="Fast macOS iOS Simulator offload via simctl")
+    p_sim.add_argument("sim_action", choices=["list", "boot", "shutdown", "install", "launch", "open_url", "screenshot"])
+    p_sim.add_argument("--sim-udid", default="booted")
+    p_sim.add_argument("--bundle-id")
+    p_sim.add_argument("--url")
+    p_sim.add_argument("--path")
+    p_sim.add_argument("--output")
+
+    p_br = sub.add_parser("bridge", help="Call in-app #if DEBUG route/state bridge over USB port forwarding")
+    p_br.add_argument("--udid", default=argparse.SUPPRESS)
+    p_br.add_argument("bridge_action", choices=["health", "state", "route", "reset", "seed"])
+    p_br.add_argument("--route")
+    p_br.add_argument("--params", help="JSON object")
+    p_br.add_argument("--scope", default="all")
+    p_br.add_argument("--port", type=int, default=9200)
 
     p_scroll = sub.add_parser("scroll", help="Zero-token local continuous scroll with RAM-frame bottom detection")
     p_scroll.add_argument("--udid", default=argparse.SUPPRESS)
@@ -314,6 +346,38 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.cmd == "farm":
+        from ios_pilot.farm import run_fleet
+        raw_str = args.tasks_json.strip()
+        if raw_str.startswith("["):
+            tasks = json.loads(raw_str)
+        else:
+            tasks = json.loads(Path(raw_str).expanduser().read_text(encoding="utf-8"))
+        udid_list = [u.strip() for u in args.udids.split(",") if u.strip()] if args.udids else None
+        res = run_fleet(tasks, udids=udid_list, connection=args.connection, out_root=args.out)
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "sim":
+        from ios_pilot.simulator import simulator_action
+        _emit(
+            simulator_action(
+                args.sim_action,
+                udid=args.sim_udid,
+                bundle_id=args.bundle_id,
+                url=args.url,
+                path=args.path,
+                output=args.output,
+            )
+        )
+        return 0
+    if args.cmd == "macro" and args.action in ("list", "delete"):
+        from ios_pilot.macros import delete_macro, list_macros
+        if args.action == "list":
+            _emit({"macros": list_macros()})
+        else:
+            _emit({"deleted": delete_macro(args.name), "name": args.name})
+        return 0
+
     udid = _pick_udid(getattr(args, "udid", None))
 
     if args.cmd == "status":
@@ -349,8 +413,23 @@ def main(argv: list[str] | None = None) -> int:
                 port=args.port,
                 mjpeg_port=args.mjpeg_port,
                 connection=args.connection,
+                warmup_vlm=args.warmup_vlm,
             )
         )
+        return 0
+
+    if args.cmd == "bridge":
+        ensure_daemon(udid)
+        params_obj = json.loads(args.params) if args.params else {}
+        mapping = {
+            "health": ("GET", "/__qa/health", None),
+            "state": ("GET", "/__qa/state", None),
+            "route": ("POST", "/__qa/route", {"route": args.route or "", "params": params_obj}),
+            "reset": ("POST", "/__qa/reset", {"scope": args.scope}),
+            "seed": ("POST", "/__qa/seed", params_obj),
+        }
+        method, path, payload = mapping[args.bridge_action]
+        _emit(rpc(udid, "debug_bridge", timeout=15.0, method=method, path=path, payload=payload, port=args.port))
         return 0
 
     if args.cmd == "sleep":
@@ -384,7 +463,8 @@ def main(argv: list[str] | None = None) -> int:
         rpc(udid, "start", timeout=60.0)
 
     if args.cmd == "observe":
-        res = rpc(udid, "observe", timeout=15.0, mode=args.mode, accurate=args.accurate, save_path=args.save_path)
+        roi_val = json.loads(args.roi) if args.roi and args.roi.lstrip().startswith("[") else args.roi
+        res = rpc(udid, "observe", timeout=15.0, mode=args.mode, roi=roi_val, accurate=args.accurate, save_path=args.save_path)
         if "image_jpeg_b64" in res:
             res["image_jpeg_b64"] = f"<base64:{len(res['image_jpeg_b64'])} chars>"
         _emit(res)
@@ -411,7 +491,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "batch":
         steps = json.loads(args.steps_json)
-        res = rpc(udid, "batch", timeout=max(30.0, len(steps) * 12.0), steps=steps, guard=not args.no_guard, out=args.out)
+        res = rpc(
+            udid,
+            "batch",
+            timeout=max(30.0, len(steps) * 12.0),
+            steps=steps,
+            guard=not args.no_guard,
+            save_macro=args.save_macro,
+            out=args.out,
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "macro":
+        res = rpc(
+            udid,
+            "run_macro",
+            timeout=180.0,
+            name=args.name,
+            guard=not args.no_guard,
+            out=args.out,
+        )
         _emit(res)
         return 0 if res.get("ok") else 1
 

@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from ios_pilot.frames import Frame, ScreenStream, crop_region, thumb_delta
+from ios_pilot.macros import build_patch_anchor, verify_patch_anchor
 from ios_pilot.safety import GuardHit, check_guard
 from ios_pilot.vision import Locator, stable_digest
 from ios_pilot.wda import Client, WDAError
@@ -72,6 +73,16 @@ ACTION_ALIASES: dict[str, str] = {
     "pull_file": "pull_file",
     "装包": "install_app",
     "install_app": "install_app",
+    "直达路由": "debug_route",
+    "debug_route": "debug_route",
+    "读取状态": "debug_state",
+    "debug_state": "debug_state",
+    "重置状态": "debug_reset",
+    "debug_reset": "debug_reset",
+    "注入状态": "debug_seed",
+    "debug_seed": "debug_seed",
+    "深链": "deep_link",
+    "deep_link": "deep_link",
 }
 
 KNOWN_KEYS = set(ACTION_ALIASES.keys())
@@ -182,10 +193,12 @@ class FlowEngine:
         locator: Locator,
         window_size: dict[str, int],
         transfer_cb: Any = None,
+        bridge_cb: Any = None,
         out_dir: Path | None = None,
         adapter: Any = None,
         guard_enabled: bool = True,
         host_vision_fallback: bool = False,
+        record_macro: bool = False,
     ):
         self.udid = udid
         self.c = client
@@ -193,12 +206,16 @@ class FlowEngine:
         self.loc = locator
         self.size = dict(window_size)
         self.transfer_cb = transfer_cb
+        self.bridge_cb = bridge_cb
         self.out = out_dir
         self.adapter = adapter
         self.guard_enabled = guard_enabled
         self.host_vision_fallback = host_vision_fallback
+        self.record_macro = record_macro
+        self.recorded_steps: list[dict[str, Any]] = []
         self.events: list[dict[str, Any]] = []
         self.actions_executed = 0
+        self.self_heals = 0
 
     def active_bundle(self) -> str:
         info = self.c.get("/wda/activeAppInfo")
@@ -274,9 +291,40 @@ class FlowEngine:
         reached_end = False
         stale_streak = 0
         deltas: list[float] = []
+        total_swipes = max(1, min(int(count), 60))
+
+        # Tier 2 ultra-fast path: compile fixed multi-swipe chains into ONE W3C /actions HTTP call!
+        if not stop_on_end and not guard and total_swipes >= 2:
+            a, b = self.to_px(normalize_point(start)), self.to_px(normalize_point(end))
+            move_ms = max(40, round(duration * 1000))
+            hold_ms = max(0, round(hold * 1000))
+            gap_ms = max(15, round(interval * 1000))
+            pointer_ops: list[dict[str, Any]] = []
+            for _ in range(total_swipes):
+                pointer_ops.extend(
+                    [
+                        {"type": "pointerMove", "duration": 0, "x": a["x"], "y": a["y"]},
+                        {"type": "pointerDown", "button": 0},
+                        {"type": "pause", "duration": 25},
+                        {"type": "pointerMove", "duration": move_ms, "x": b["x"], "y": b["y"]},
+                        {"type": "pause", "duration": hold_ms},
+                        {"type": "pointerUp", "button": 0},
+                        {"type": "pause", "duration": gap_ms},
+                    ]
+                )
+            est_sec = total_swipes * (duration + hold + interval + 0.05) + 8.0
+            self.c.actions(pointer_ops, timeout=est_sec)
+            self.actions_executed += total_swipes
+            return {
+                "swipes": total_swipes,
+                "reached_end": False,
+                "deltas": [],
+                "via": "w3c_actions_chain",
+            }
+
         prev_thumb = self.screen.fresh(max_age_ms=150.0).thumb if stop_on_end else None
 
-        for _ in range(max(1, min(int(count), 60))):
+        for _ in range(total_swipes):
             self.swipe_once(start, end, duration=duration, hold=hold, press=0.03)
             swipes_done += 1
             if interval > 0:
@@ -433,17 +481,20 @@ class FlowEngine:
                     )
                 raise ValueError(f"Visual assertion failed: {labels[0]}")
 
-            # L1: Native Apple Vision OCR (Fast first, Accurate fallback on miss)
-            if self.loc.models.fast == "apple-vision" or is_text_assert:
+            # L1: Native Apple Vision OCR (skip OCR when caller explicitly requests visual/VLM grounding)
+            roi = row.get("roi") or row.get("区域")
+            force_visual = bool(row.get("复杂定位") or row.get("visual"))
+            if not force_visual and (self.loc.models.fast == "apple-vision" or is_text_assert):
                 found = self.loc.search_text(
                     frame,
                     labels,
                     contains=is_text_assert or bool(row.get("contains")),
                     allow_accurate_fallback=True,
+                    roi=roi,
                 )
-                ocr_lines_for_guard = self.loc.ocr_lines(frame, accurate=False)
-                via = "ocr"
-            elif self.loc.models.is_available(self.loc.models.fast):
+                ocr_lines_for_guard = self.loc.ocr_lines(frame, accurate=False, roi=roi)
+                via = "ocr_roi" if roi is not None else "ocr"
+            elif not force_visual and self.loc.models.is_available(self.loc.models.fast):
                 found = self.loc.ask_vlm(frame, labels[0], strong=False)
                 via = "vlm_fast"
 
@@ -505,32 +556,52 @@ class FlowEngine:
             time.sleep(0.08)
 
     def _try_w3c_pointer_batch(self, sub_steps: list[tuple[str, Any, dict[str, Any]]]) -> bool:
-        """Compile pure coordinate tap/wait chains into a single W3C /actions HTTP call."""
+        """Compile pure coordinate tap/swipe/wait chains into a SINGLE W3C /actions HTTP call."""
         if len(sub_steps) < 2:
             return False
-        if not all(act in ("tap_xy", "wait") for act, _, _ in sub_steps):
+        if not all(act in ("tap_xy", "swipe", "wait") for act, _, _ in sub_steps):
             return False
         pointer_ops: list[dict[str, Any]] = []
         total_ms = 0
-        for act, val, _row in sub_steps:
+        touch_count = 0
+        for act, val, row in sub_steps:
             if act == "wait":
                 ms = max(0, round(float(val) * 1000))
                 pointer_ops.append({"type": "pause", "duration": ms})
                 total_ms += ms
-            else:
+            elif act == "tap_xy":
                 px = self.to_px(normalize_point(val))
                 pointer_ops.extend(
                     [
                         {"type": "pointerMove", "duration": 0, "x": px["x"], "y": px["y"]},
                         {"type": "pointerDown", "button": 0},
-                        {"type": "pause", "duration": 35},
+                        {"type": "pause", "duration": 30},
                         {"type": "pointerUp", "button": 0},
-                        {"type": "pause", "duration": 45},
+                        {"type": "pause", "duration": 40},
                     ]
                 )
-                total_ms += 80
+                total_ms += 70
+                touch_count += 1
+            elif act == "swipe":
+                start, end = val
+                a, b = self.to_px(normalize_point(start)), self.to_px(normalize_point(end))
+                dur_ms = max(40, round(float(row.get("秒", row.get("duration", 0.42))) * 1000))
+                hold_ms = max(0, round(float(row.get("收尾停留", row.get("hold", 0.04))) * 1000))
+                pointer_ops.extend(
+                    [
+                        {"type": "pointerMove", "duration": 0, "x": a["x"], "y": a["y"]},
+                        {"type": "pointerDown", "button": 0},
+                        {"type": "pause", "duration": 25},
+                        {"type": "pointerMove", "duration": dur_ms, "x": b["x"], "y": b["y"]},
+                        {"type": "pause", "duration": hold_ms},
+                        {"type": "pointerUp", "button": 0},
+                        {"type": "pause", "duration": 35},
+                    ]
+                )
+                total_ms += dur_ms + hold_ms + 60
+                touch_count += 1
         self.c.actions(pointer_ops, timeout=max(10.0, total_ms / 1000.0 + 6.0))
-        self.actions_executed += sum(1 for a, _, _ in sub_steps if a == "tap_xy")
+        self.actions_executed += touch_count
         return True
 
     def execute_step(self, idx: int, parsed: tuple[str, Any, dict[str, Any]]) -> dict[str, Any]:
@@ -634,7 +705,7 @@ class FlowEngine:
                 expected_bundle=expected_app,
             )
             info.update(res)
-            info["via"] = "local_scroll"
+            info["via"] = res.get("via", "local_scroll")
 
         elif action == "batch":
             if not isinstance(value, list) or not value:
@@ -659,6 +730,7 @@ class FlowEngine:
                 info["via"] = "xy"
             else:
                 xy, via, frame = self.locate(idx, action, value, row, timeout)
+                self._last_located_frame = frame
                 info["via"] = via
                 if action in ("assert_text", "assert_visual", "wait_for"):
                     info["point"] = [round(xy[0], 4), round(xy[1], 4)]
@@ -708,12 +780,171 @@ class FlowEngine:
             info["transfer"] = res
             info["via"] = "transfer"
 
+        elif action == "deep_link":
+            target_url = str(value)
+            bundle = row.get("bundle_id") or row.get("应用")
+            payload = {"url": target_url}
+            if bundle:
+                payload["bundleId"] = bundle
+            self.c.post("/url", payload)
+            self.actions_executed += 1
+            info["url"] = target_url
+            info["via"] = "deep_link"
+
+        elif action in ("debug_route", "debug_state", "debug_reset", "debug_seed"):
+            if self.bridge_cb is None:
+                raise RuntimeError("Debug bridge callback unavailable")
+            port = int(row.get("port", 9200))
+            if action == "debug_route":
+                route = value if isinstance(value, str) else str(value.get("route"))
+                params = value.get("params", {}) if isinstance(value, dict) else (row.get("params") or {})
+                res = self.bridge_cb("POST", "/__qa/route", {"route": route, "params": params}, port)
+            elif action == "debug_state":
+                res = self.bridge_cb("GET", "/__qa/state", None, port)
+            elif action == "debug_reset":
+                scope = str(value or row.get("scope") or "all")
+                res = self.bridge_cb("POST", "/__qa/reset", {"scope": scope}, port)
+            else:
+                payload = value if isinstance(value, dict) else (row.get("payload") or {})
+                res = self.bridge_cb("POST", "/__qa/seed", payload, port)
+            info["bridge"] = res
+            info["via"] = "debug_bridge"
+
         else:
             raise ValueError(f"Unsupported action: {action}")
+
+        if self.record_macro:
+            rec = self._compile_record_entry(action, value, row, info, getattr(self, "_last_located_frame", None))
+            if rec is not None:
+                self.recorded_steps.append(rec)
+            self._last_located_frame = None
 
         info["ms"] = round((time.monotonic() - t0) * 1000.0, 2)
         self.events.append(info)
         return info
+
+    def _compile_record_entry(
+        self,
+        action: str,
+        value: Any,
+        row: dict[str, Any],
+        info: dict[str, Any],
+        frame: Frame | None,
+    ) -> dict[str, Any] | None:
+        if action in ("tap", "long_press") and info.get("point"):
+            entry: dict[str, Any] = {
+                "action": action,
+                "target": value,
+                "point": info["point"],
+                "roi": row.get("roi") or row.get("区域"),
+                "accessibility_id": row.get("标识") or row.get("accessibility_id"),
+                "duration": float(row.get("秒", row.get("duration", 0.8))) if action == "long_press" else None,
+            }
+            if frame is not None:
+                entry["anchor"] = build_patch_anchor(frame, (info["point"][0], info["point"][1]))
+            return entry
+        if action == "tap_xy":
+            return {"action": "tap_xy", "value": value}
+        if action == "swipe":
+            return {
+                "action": "swipe",
+                "value": value,
+                "duration": float(row.get("秒", row.get("duration", 0.45))),
+                "hold": float(row.get("收尾停留", row.get("hold", 0.05))),
+            }
+        if action in ("launch", "activate", "url", "deep_link", "home", "button", "type", "wait", "wait_settled", "control_center", "continuous_scroll", "debug_route", "debug_reset"):
+            clean = {"action": action, "value": value}
+            for k in ("duration", "interval", "count", "direction", "stop_on_end", "quiet_ms", "params", "port"):
+                if k in row:
+                    clean[k] = row[k]
+            return clean
+        return None
+
+    def run_compiled_macro(self, macro: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+        """Replay a compiled macro at native speed with <2ms patch verification & in-place self-healing."""
+        steps = list(macro.get("steps") or [])
+        mutated = False
+        i = 0
+        while i < len(steps):
+            st = steps[i]
+            act = st.get("action")
+
+            # Merge contiguous pure coordinate tap_xy / swipe / wait steps into ONE W3C /actions call!
+            if act in ("tap_xy", "swipe", "wait"):
+                run_chunk: list[tuple[str, Any, dict[str, Any]]] = []
+                j = i
+                while j < len(steps) and steps[j].get("action") in ("tap_xy", "swipe", "wait"):
+                    run_chunk.append((steps[j]["action"], steps[j].get("value"), steps[j]))
+                    j += 1
+                if len(run_chunk) >= 2 and self._try_w3c_pointer_batch(run_chunk):
+                    self.events.append(
+                        {"index": i + 1, "action": "macro_w3c_chunk", "via": "w3c_actions", "merged": len(run_chunk)}
+                    )
+                    i = j
+                    continue
+
+            if act in ("tap", "long_press") and st.get("anchor") and st.get("point"):
+                t0 = time.monotonic()
+                frame = self.screen.fresh(max_age_ms=120.0)
+                ok, dist = verify_patch_anchor(frame, st["anchor"])
+                if ok:
+                    pt = normalize_point(st["point"])
+                    px = self.to_px(pt)
+                    if act == "long_press":
+                        self.c.long_press_xy(**px, duration=float(st.get("duration") or 0.8))
+                    else:
+                        self.c.tap_xy(**px)
+                    self.actions_executed += 1
+                    self.events.append(
+                        {
+                            "index": i + 1,
+                            "action": act,
+                            "via": "macro_patch_hit",
+                            "point": [round(pt[0], 4), round(pt[1], 4)],
+                            "patch_delta": dist,
+                            "ms": round((time.monotonic() - t0) * 1000.0, 2),
+                        }
+                    )
+                    i += 1
+                    continue
+
+                # Self-heal in place via L1 OCR / L2 local VLM (or escalate cleanly to L3 host LLM)
+                heal_row = {
+                    "roi": st.get("roi"),
+                    "accessibility_id": st.get("accessibility_id"),
+                    "no_cache": True,
+                }
+                new_pt, via, new_frame = self.locate(i, act, st["target"], heal_row, timeout=4.0)
+                px = self.to_px(new_pt)
+                if act == "long_press":
+                    self.c.long_press_xy(**px, duration=float(st.get("duration") or 0.8))
+                else:
+                    self.c.tap_xy(**px)
+                self.actions_executed += 1
+                self.self_heals += 1
+                st["point"] = [round(new_pt[0], 5), round(new_pt[1], 5)]
+                st["anchor"] = build_patch_anchor(new_frame, new_pt)
+                mutated = True
+                self.events.append(
+                    {
+                        "index": i + 1,
+                        "action": act,
+                        "via": f"self_healed:{via}",
+                        "point": [round(new_pt[0], 4), round(new_pt[1], 4)],
+                        "ms": round((time.monotonic() - t0) * 1000.0, 2),
+                    }
+                )
+                i += 1
+                continue
+
+            parsed = parse_step(st)
+            self.execute_step(i, parsed)
+            i += 1
+
+        macro["steps"] = steps
+        macro["runs"] = int(macro.get("runs", 0)) + 1
+        macro["self_heals"] = int(macro.get("self_heals", 0)) + self.self_heals
+        return self.events, mutated
 
     def run_steps(self, raw_steps: list[Any], *, emit_progress: bool = False) -> list[dict[str, Any]]:
         parsed_steps = [parse_step(s) for s in raw_steps]
